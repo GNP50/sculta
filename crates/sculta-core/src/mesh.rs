@@ -1571,17 +1571,18 @@ impl PolyMesh {
             }
         }
 
+        let fn_valid: Vec<bool> = face_eff_n.iter().map(|n| n.len_sq() > 1e-18).collect();
         // Precompute `(area * opening_angle) * face_eff_n` once per corner instead of `valence` times!
-        let mut corner_weighted_n = vec![Vec3::ZERO; total_corners];
-        let mut fn_valid = vec![false; nf];
-        for (fi, f) in self.faces.iter().enumerate() {
-            let fn0 = face_eff_n[fi];
-            if fn0.len_sq() <= 1e-18 {
-                continue;
-            }
-            fn_valid[fi] = true;
-            if face_cos_thresh[fi].is_some() {
-                let base = face_offsets[fi];
+        let corner_weighted_n = crate::threads::map_ranges(nf, nf / 4, |range| {
+            let mut out =
+                vec![Vec3::ZERO; face_offsets[range.end] - face_offsets[range.start]];
+            let first = face_offsets[range.start];
+            for fi in range {
+                if !fn_valid[fi] || face_cos_thresh[fi].is_none() {
+                    continue;
+                }
+                let f = &self.faces[fi];
+                let base = face_offsets[fi] - first;
                 let k = f.verts.len();
                 let w_base = if face_weighted[fi] {
                     face_eff_area[fi]
@@ -1599,10 +1600,12 @@ impl PolyMesh {
                         let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
                         w *= ang;
                     }
-                    corner_weighted_n[base + ci] = fn0 * w;
+                    out[base + ci] = face_eff_n[fi] * w;
                 }
             }
-        }
+            out
+        })
+        .concat();
 
         let incident_fallback = |vi: usize| -> Vec3 {
             let mut acc = Vec3::ZERO;
@@ -1617,88 +1620,93 @@ impl PolyMesh {
             acc
         };
 
-        let mut flat = Vec::with_capacity(total_corners);
-        for (fi, f) in self.faces.iter().enumerate() {
-            let fn0 = face_eff_n[fi];
-            let fn0_valid = fn_valid[fi];
-            let ct_opt = face_cos_thresh[fi];
-            let wt_here = face_weighted[fi];
-            let sid_here = face_span_id[fi];
-            for &vi in &f.verts {
-                let mut acc = Vec3::ZERO;
-                if let Some(ct) = ct_opt {
-                    let thresh = ct - 1e-6;
-                    if fn0_valid && vi < nv {
-                        let inc = &v_inc[v_ptr[vi] as usize..v_ptr[vi + 1] as usize];
-                        let (mut max_primary_area, mut max_any_area) = (0.0f64, 0.0f64);
-                        if wt_here {
-                            for &(nfi_u32, _) in inc {
+        let flat = crate::threads::map_ranges(nf, nf / 3, |range| {
+            let mut flat = Vec::with_capacity(face_offsets[range.end] - face_offsets[range.start]);
+            for fi in range {
+                let f = &self.faces[fi];
+                let fn0 = face_eff_n[fi];
+                let fn0_valid = fn_valid[fi];
+                let ct_opt = face_cos_thresh[fi];
+                let wt_here = face_weighted[fi];
+                let sid_here = face_span_id[fi];
+                for &vi in &f.verts {
+                    let mut acc = Vec3::ZERO;
+                    if let Some(ct) = ct_opt {
+                        let thresh = ct - 1e-6;
+                        if fn0_valid && vi < nv {
+                            let inc = &v_inc[v_ptr[vi] as usize..v_ptr[vi + 1] as usize];
+                            let (mut max_primary_area, mut max_any_area) = (0.0f64, 0.0f64);
+                            if wt_here {
+                                for &(nfi_u32, _) in inc {
+                                    let nfi = nfi_u32 as usize;
+                                    if fn_valid[nfi]
+                                        && (!has_spans || face_span_id[nfi] == sid_here)
+                                        && fn0.dot(face_eff_n[nfi]) >= thresh
+                                    {
+                                        let a = face_eff_area[nfi];
+                                        max_any_area = max_any_area.max(a);
+                                        if !is_bevel_face[nfi] {
+                                            max_primary_area = max_primary_area.max(a);
+                                        }
+                                    }
+                                }
+                            }
+                            for &(nfi_u32, ngci_u32) in inc {
                                 let nfi = nfi_u32 as usize;
                                 if fn_valid[nfi]
                                     && (!has_spans || face_span_id[nfi] == sid_here)
                                     && fn0.dot(face_eff_n[nfi]) >= thresh
                                 {
-                                    let a = face_eff_area[nfi];
-                                    max_any_area = max_any_area.max(a);
-                                    if !is_bevel_face[nfi] {
-                                        max_primary_area = max_primary_area.max(a);
-                                    }
-                                }
-                            }
-                        }
-                        for &(nfi_u32, ngci_u32) in inc {
-                            let nfi = nfi_u32 as usize;
-                            if fn_valid[nfi]
-                                && (!has_spans || face_span_id[nfi] == sid_here)
-                                && fn0.dot(face_eff_n[nfi]) >= thresh
-                            {
-                                if wt_here {
-                                    // G1 fillet-rail & dominant CAD plane normal locking:
-                                    // Primary (non-bevel) CAD planes never absorb chord error from
-                                    // `bevel` strips or micro-chamfers >= 16x smaller in coplanar area,
-                                    // while adjacent fillet rail corners snap cleanly to the primary plane.
-                                    if max_primary_area > 0.0 {
-                                        if is_bevel_face[nfi]
-                                            || face_eff_area[nfi] * 16.0 < max_primary_area
-                                        {
+                                    if wt_here {
+                                        // G1 fillet-rail & dominant CAD plane normal locking:
+                                        // Primary (non-bevel) CAD planes never absorb chord error from
+                                        // `bevel` strips or micro-chamfers >= 16x smaller in coplanar area,
+                                        // while adjacent fillet rail corners snap cleanly to the primary plane.
+                                        if max_primary_area > 0.0 {
+                                            if is_bevel_face[nfi]
+                                                || face_eff_area[nfi] * 16.0 < max_primary_area
+                                            {
+                                                continue;
+                                            }
+                                        } else if face_eff_area[nfi] * 16.0 < max_any_area {
                                             continue;
                                         }
-                                    } else if face_eff_area[nfi] * 16.0 < max_any_area {
-                                        continue;
                                     }
+                                    acc += corner_weighted_n[ngci_u32 as usize];
                                 }
-                                acc += corner_weighted_n[ngci_u32 as usize];
                             }
                         }
+                    } else if fn0_valid {
+                        acc = fn0;
                     }
-                } else if fn0_valid {
-                    acc = fn0;
-                }
 
-                let n = if acc.len_sq() > 1e-18 {
-                    acc.normalized()
-                } else if fn0_valid {
-                    fn0.normalized()
-                } else {
-                    // Degenerate/collinear sliver face: inherit unit normal from incident valid faces
-                    let fb = incident_fallback(vi);
-                    if fb.len_sq() > 1e-18 {
-                        fb.normalized()
+                    let n = if acc.len_sq() > 1e-18 {
+                        acc.normalized()
+                    } else if fn0_valid {
+                        fn0.normalized()
                     } else {
-                        let mut face_fb = Vec3::ZERO;
-                        for &ovi in &f.verts {
-                            face_fb += incident_fallback(ovi);
-                        }
-                        if face_fb.len_sq() > 1e-18 {
-                            face_fb.normalized()
+                        // Degenerate/collinear sliver face: inherit unit normal from incident valid faces
+                        let fb = incident_fallback(vi);
+                        if fb.len_sq() > 1e-18 {
+                            fb.normalized()
                         } else {
-                            Vec3::Z
+                            let mut face_fb = Vec3::ZERO;
+                            for &ovi in &f.verts {
+                                face_fb += incident_fallback(ovi);
+                            }
+                            if face_fb.len_sq() > 1e-18 {
+                                face_fb.normalized()
+                            } else {
+                                Vec3::Z
+                            }
                         }
-                    }
-                };
-                flat.push(n);
+                    };
+                    flat.push(n);
+                }
             }
-        }
+            flat
+        })
+        .concat();
         (flat, face_offsets)
     }
 

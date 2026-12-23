@@ -148,7 +148,7 @@ pub(crate) struct Index {
 pub(crate) struct IndexStep {
     pub(crate) line: u32,
     pub(crate) at: Option<Expr>,
-    pub(crate) slice: Option<(Option<Expr>, Option<Expr>)>,
+    pub(crate) slice: Option<Box<(Option<Expr>, Option<Expr>)>>,
 }
 
 impl Expr {
@@ -191,7 +191,7 @@ impl Expr {
             Expr::Index(index) => {
                 visit(&index.base);
                 for step in &index.steps {
-                    let slice = step.slice.iter().flat_map(|(stop, by)| [stop, by]);
+                    let slice = step.slice.as_deref().into_iter().flat_map(|(stop, by)| [stop, by]);
                     std::iter::once(&step.at).chain(slice).flatten().for_each(&mut *visit);
                 }
             }

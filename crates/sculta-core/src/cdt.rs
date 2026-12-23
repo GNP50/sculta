@@ -89,6 +89,75 @@ impl CdtScratch {
     }
 }
 
+/// Up to this many points it is faster to look at each one than to use a [`PointGrid`].
+const GRID_MIN_POINTS: usize = 48;
+
+/// Points sorted into square cells, about one point per cell.
+#[derive(Default)]
+struct PointGrid {
+    /// How many points it was built from; 0 when it is out of date.
+    points: usize,
+    min: [f64; 2],
+    inv_cell: [f64; 2],
+    side: usize,
+    /// Where each cell starts in `items`, and one more for the end.
+    starts: Vec<u32>,
+    items: Vec<u32>,
+}
+
+impl PointGrid {
+    /// A point outside the bounds belongs to the nearest cell. The index never decreases as `v`
+    /// grows, so the cells between two corners hold every point between them.
+    #[inline]
+    fn index(&self, v: f64, axis: usize) -> usize {
+        // `as` saturates: negative to 0.
+        (((v - self.min[axis]) * self.inv_cell[axis]) as usize).min(self.side - 1)
+    }
+
+    fn cell(&self, p: [f64; 2]) -> usize {
+        self.index(p[1], 1) * self.side + self.index(p[0], 0)
+    }
+
+    fn build(&mut self, p: &[[f64; 2]]) {
+        self.points = p.len();
+        self.side = (p.len() as f64).sqrt() as usize + 1;
+        for axis in 0..2 {
+            let (lo, hi) = p.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| {
+                (lo.min(q[axis]), hi.max(q[axis]))
+            });
+            self.min[axis] = lo;
+            self.inv_cell[axis] = self.side as f64 / (hi - lo).max(1e-300);
+        }
+        self.starts.clear();
+        self.starts.resize(self.side * self.side + 1, 0);
+        for &q in p {
+            let cell = self.cell(q);
+            self.starts[cell] += 1;
+        }
+        let mut end = 0;
+        for start in &mut self.starts {
+            end += *start;
+            *start = end;
+        }
+        self.items.clear();
+        self.items.resize(p.len(), 0);
+        for (i, &q) in p.iter().enumerate() {
+            let cell = self.cell(q);
+            self.starts[cell] -= 1;
+            self.items[self.starts[cell] as usize] = i as u32;
+        }
+    }
+
+    fn for_each_in(&self, min: [f64; 2], max: [f64; 2], visit: &mut impl FnMut(u32)) {
+        let (x0, x1) = (self.index(min[0], 0), self.index(max[0], 0));
+        for y in self.index(min[1], 1)..=self.index(max[1], 1) {
+            let row = y * self.side;
+            let items = self.starts[row + x0] as usize..self.starts[row + x1 + 1] as usize;
+            self.items[items].iter().copied().for_each(&mut *visit);
+        }
+    }
+}
+
 /// Counter-clockwise triangles over `p`; `nb[t][i]` is the triangle across the edge opposite
 /// vertex `i` of `t`, `fixed[t][i]` marks that edge as a constraint (or the outer boundary).
 pub(crate) struct Cdt {
@@ -99,6 +168,8 @@ pub(crate) struct Cdt {
     /// One currently valid incident triangle index per vertex `0..p.len()`.
     v_tri: Vec<u32>,
     legalize_stack: Vec<(u32, usize)>,
+    /// `p` by position, for finding the points on a segment.
+    grid: PointGrid,
     /// Distance below which a point counts as on a line.
     tol: f64,
     last: usize,
@@ -113,6 +184,7 @@ impl Cdt {
             fixed: Vec::with_capacity(tris),
             v_tri: Vec::with_capacity(points),
             legalize_stack: Vec::with_capacity(32),
+            grid: PointGrid::default(),
             tol: 0.0,
             last: 0,
         }
@@ -126,6 +198,7 @@ impl Cdt {
         }
         self.p.clear();
         self.p.extend_from_slice(&c);
+        self.grid.points = 0;
         self.t.clear();
         self.t.push([0, 1, 2]);
         self.nb.clear();
@@ -663,23 +736,36 @@ impl Cdt {
         let max_x = pa[0].max(pb[0]) + self.tol;
         let min_y = pa[1].min(pb[1]) - self.tol;
         let max_y = pa[1].max(pb[1]) + self.tol;
+        let small = self.p.len() <= GRID_MIN_POINTS;
+        if !small && self.grid.points != self.p.len() {
+            self.grid.build(&self.p);
+        }
         // A vertex lying on the segment splits it.
         let mut on_seg: Option<(f64, u32)> = None;
-        for w in 0..self.p.len() as u32 {
+        let mut visit = |w: u32| {
             if w == a || w == b {
-                continue;
+                return;
             }
             let pw = self.pt(w);
             if pw[0] < min_x || pw[0] > max_x || pw[1] < min_y || pw[1] > max_y {
-                continue;
+                return;
             }
             if orient(pa, pb, pw).abs() > tol_cross {
-                continue;
+                return;
             }
             let s = ((pw[0] - pa[0]) * dx + (pw[1] - pa[1]) * dy) * inv_len_sq;
-            if s > s_eps && (1.0 - s) > s_eps && on_seg.is_none_or(|(s0, _)| s < s0) {
+            // The first along the segment, and the lowest index where two are level.
+            if s > s_eps
+                && (1.0 - s) > s_eps
+                && on_seg.is_none_or(|(s0, w0)| s < s0 || (s == s0 && w < w0))
+            {
                 on_seg = Some((s, w));
             }
+        };
+        if small {
+            (0..self.p.len() as u32).for_each(visit);
+        } else {
+            self.grid.for_each_in([min_x, min_y], [max_x, max_y], &mut visit);
         }
         if let Some((_, w)) = on_seg {
             self.constrain_with_queue(a, w, queue)?;

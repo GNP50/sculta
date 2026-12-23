@@ -489,7 +489,7 @@ impl Interpreter<'_> {
     fn eval_index_step(&mut self, val: Val, step: &IndexStep) -> Result<Val, String> {
         let line = step.line;
         let first = self.eval_bound(step.at.as_ref(), line)?;
-        if let Some((stop, by)) = &step.slice {
+        if let Some((stop, by)) = step.slice.as_deref() {
             let stop = self.eval_bound(stop.as_ref(), line)?;
             let by = self.eval_bound(by.as_ref(), line)?.unwrap_or(1);
             if by == 0 {

@@ -1633,10 +1633,19 @@ pub(crate) fn write_grouped_scene_glb(
         proto_clusters[inst.proto_idx].push(ii);
     }
 
-    for (pi, arc_mesh) in prototypes.iter().enumerate() {
+    let n_faces: usize = prototypes.iter().map(|mesh| mesh.faces.len()).sum();
+    let packed_meshes = crate::threads::map_ranges(prototypes.len(), n_faces, |range| {
+        prototypes[range]
+            .iter()
+            .map(|mesh| pack_glb_primitives_with_mode(mesh, opts.yup, k, opts.by_corner))
+            .collect::<Vec<_>>()
+    });
+
+    for (pi, (arc_mesh, packed)) in
+        prototypes.iter().zip(packed_meshes.into_iter().flatten()).enumerate()
+    {
         let mesh = arc_mesh.as_ref();
         let has_mats = !mesh.materials.is_empty();
-        let packed = pack_glb_primitives_with_mode(mesh, opts.yup, k, opts.by_corner);
         if packed.is_empty() {
             continue;
         }

@@ -13,7 +13,7 @@ mod grammar {
     include!(concat!(env!("OUT_DIR"), "/grammar.rs"));
 }
 
-type Error = ParseError<u32, Token, String>;
+type Error<'t> = ParseError<u32, &'t Token, String>;
 
 /// Parse a script. The error is one of the text itself, such as an unterminated string. A
 /// statement that does not follow the grammar becomes [`StmtKind::Invalid`] and ends the list,
@@ -52,7 +52,7 @@ fn parse_stmt(parser: &grammar::StmtParser, toks: &[Lexeme], end: usize) -> Resu
     if let Some(deep) = toks[..end].iter().find(|l| l.pos.level > MAX_PARSE_DEPTH) {
         return Err(depth_error(deep.pos.line as usize));
     }
-    let input = toks[..end].iter().zip(0..).map(|(l, i)| Ok((i, l.token.clone(), i)));
+    let input = toks[..end].iter().zip(0..).map(|(l, i)| Ok((i, &l.token, i)));
     parser.parse(toks, input).map_err(|err| describe_error(err, toks, end))
 }
 
@@ -66,7 +66,7 @@ pub(crate) fn depth_error(line: usize) -> String {
     )
 }
 
-fn describe_error(err: Error, toks: &[Lexeme], end: usize) -> String {
+fn describe_error(err: Error<'_>, toks: &[Lexeme], end: usize) -> String {
     let (at, expected) = match err {
         ParseError::User { error } => return error,
         ParseError::UnrecognizedToken { token: (at, ..), expected } => (at as usize, expected),
@@ -350,16 +350,16 @@ fn sign(op: ArithOp, line: u32, value: Expr) -> Expr {
     }
 }
 
-fn name(name: Name, line: u32) -> Expr {
+fn name(name: &Name, line: u32) -> Expr {
     match &*name.text {
         "true" | "True" => Expr::Literal(Val::Bool(true)),
         "false" | "False" => Expr::Literal(Val::Bool(false)),
         "pi" | "PI" => Expr::Literal(Val::Num(std::f64::consts::PI)),
-        _ => Expr::Name { name, line },
+        _ => Expr::Name { name: name.clone(), line },
     }
 }
 
-fn targets(names: Vec<Name>, unpack: bool, at: Pos) -> Result<Targets, Error> {
+fn targets<'t>(names: Vec<&'t Name>, unpack: bool, at: Pos) -> Result<Targets, Error<'t>> {
     let twice = names.iter().enumerate().find(|(i, name)| names[..*i].contains(name));
     if let Some((_, name)) = twice {
         let error = format!(
@@ -368,10 +368,10 @@ fn targets(names: Vec<Name>, unpack: bool, at: Pos) -> Result<Targets, Error> {
         );
         return Err(ParseError::User { error });
     }
-    Ok(Targets { names, unpack })
+    Ok(Targets { names: names.into_iter().cloned().collect(), unpack })
 }
 
-fn call(name: Name, args: Vec<Arg>, at: Pos) -> Result<Call, Error> {
+fn call<'t>(name: &Name, args: Vec<Arg>, at: Pos) -> Result<Call, Error<'t>> {
     for (i, arg) in args.iter().enumerate() {
         if arg.key.is_some() && args[..i].iter().any(|a| a.key == arg.key) {
             let key = arg.key.as_ref().map_or("", |k| &k.text);
@@ -381,5 +381,5 @@ fn call(name: Name, args: Vec<Arg>, at: Pos) -> Result<Call, Error> {
     }
     let plain = args.iter().all(|arg| arg.key.is_none());
     let math = NumberFn::of(&name.text).filter(|f| plain && f.takes(args.len()));
-    Ok(Call { name, args, at, math })
+    Ok(Call { name: name.clone(), args, at, math })
 }

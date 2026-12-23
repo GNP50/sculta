@@ -1450,7 +1450,7 @@ fn emit_whole_tri(
 /// `t`'s edges, so the neighbours of `t` see no T-junctions. Returns `false`, emitting nothing,
 /// whenever the input is outside what it proves correct (coplanar overlaps, crossing or dangling
 /// segments, tiny or degenerate triangles, failed constraint recovery): the plane splitter runs.
-#[expect(clippy::too_many_arguments, reason = "per-triangle split stage of process_csg_side")]
+#[expect(clippy::too_many_arguments, reason = "per-triangle split stage of process_csg_tris")]
 fn split_tri_arrangement(
     t: &Tri,
     tm: &TriMeta,
@@ -1522,40 +1522,6 @@ fn split_tri_arrangement(
     true
 }
 
-#[expect(clippy::too_many_arguments, reason = "one side of the split stage")]
-fn process_csg_side(
-    src_tris: &[Tri],
-    src_meta: &[TriMeta],
-    other_tris: &[Tri],
-    other_bvh: &TriBvh,
-    op: BoolOp,
-    is_a: bool,
-    split_len: f64,
-    fz: &Frozen,
-    arrangement: bool,
-) -> Vec<OutTri> {
-    // A few large triangles of A crossed by a detailed tool take as long as many small ones.
-    let crossing = if is_a { other_tris.len() } else { 0 };
-    let micros = src_tris.len().max(2 * crossing);
-    let mut parts = crate::threads::map_ranges(src_tris.len(), micros, |range| {
-        process_csg_tris(
-            &src_tris[range.clone()],
-            &src_meta[range],
-            other_tris,
-            other_bvh,
-            op,
-            is_a,
-            split_len,
-            fz,
-            arrangement,
-        )
-    });
-    if parts.len() == 1 {
-        return parts.remove(0);
-    }
-    parts.into_iter().flatten().collect()
-}
-
 #[expect(clippy::too_many_arguments, reason = "a run of triangles of one side of the split stage")]
 fn process_csg_tris(
     src_tris: &[Tri],
@@ -1567,8 +1533,11 @@ fn process_csg_tris(
     split_len: f64,
     fz: &Frozen,
     arrangement: bool,
-) -> Vec<OutTri> {
-    let mut out_tris: Vec<OutTri> = Vec::with_capacity(src_tris.len());
+    out_tris: &mut Vec<OutTri>,
+) {
+    if src_tris.is_empty() {
+        return;
+    }
     let mut cands: Vec<u32> = Vec::with_capacity(32);
     let mut scratch_a: Vec<(PolyVerts, Aabb)> = Vec::with_capacity(16);
     let mut scratch_b: Vec<(PolyVerts, Aabb)> = Vec::with_capacity(16);
@@ -1583,7 +1552,7 @@ fn process_csg_tris(
         // Ultra-fast root-AABB rejection: guaranteed strictly outside opposing solid -> zero BVH/ray work!
         if !t.aabb.overlaps(&root_bb, 1e-5) {
             if let Some(flip) = keep_decision(op, is_a, Loc::Outside) {
-                push_out_tri(&src_meta[ti], t.v, flip, &mut out_tris);
+                push_out_tri(&src_meta[ti], t.v, flip, out_tris);
             }
             continue;
         }
@@ -1597,7 +1566,7 @@ fn process_csg_tris(
                 Loc::Outside
             };
             if let Some(flip) = keep_decision(op, is_a, loc) {
-                emit_whole_tri(t, tm, &steiner, flip, &mut out_tris, &mut cdt_scratch);
+                emit_whole_tri(t, tm, &steiner, flip, out_tris, &mut cdt_scratch);
             }
             continue;
         }
@@ -1611,7 +1580,7 @@ fn process_csg_tris(
                 op,
                 is_a,
                 &steiner,
-                &mut out_tris,
+                out_tris,
                 &mut segs,
                 &mut coplanar_cands,
                 &mut cdt_scratch,
@@ -1624,7 +1593,7 @@ fn process_csg_tris(
             // No cutting plane intersected `t` — classify `t.centroid()` directly without polygon emission
             let loc = classify_point_vs_mesh(t.centroid(), t.normal, other_tris, other_bvh, &coplanar_cands);
             if let Some(flip) = keep_decision(op, is_a, loc) {
-                push_out_tri(tm, t.v, flip, &mut out_tris);
+                push_out_tri(tm, t.v, flip, out_tris);
             }
             continue;
         }
@@ -1644,12 +1613,11 @@ fn process_csg_tris(
                     tm.lineage,
                     tm.mat_id,
                     tm.surface,
-                    &mut out_tris,
+                    out_tris,
                 );
             }
         }
     }
-    out_tris
 }
 
 /// Precomputed operand-A state (`tris_a`, `meta_a`, `bvh_a`, material remap, tag table prefix) so
@@ -1894,21 +1862,42 @@ impl<'a> PreparedCsgA<'a> {
         let meta_a = &self.meta_a;
         let bvh_a = &self.bvh_a;
 
-        let mut out_tris =
-            process_csg_side(src_a, meta_a, &tris_b, &bvh_b, op, true, split_len, fz, arr);
-        out_tris.extend(process_csg_side(
-            &tris_b,
-            &meta_b,
-            tris_a,
-            bvh_a,
-            op,
-            false,
-            f64::INFINITY,
-            &NO_FROZEN,
-            arr,
-        ));
+        // A few large triangles of A crossed by a detailed tool take as long as many small ones.
+        let (n_a, n_b) = (src_a.len(), tris_b.len());
+        let micros = n_a.max(2 * n_b) + n_b;
+        // Both sides in one go, first A's triangles and then B's: they only read each other.
+        let parts = crate::threads::map_ranges(n_a + n_b, micros, |range| {
+            let of_a = range.start.min(n_a)..range.end.min(n_a);
+            let of_b = range.start.max(n_a) - n_a..range.end.max(n_a) - n_a;
+            let mut out = Vec::with_capacity(range.len());
+            process_csg_tris(
+                &src_a[of_a.clone()],
+                &meta_a[of_a],
+                &tris_b,
+                &bvh_b,
+                op,
+                true,
+                split_len,
+                fz,
+                arr,
+                &mut out,
+            );
+            process_csg_tris(
+                &tris_b[of_b.clone()],
+                &meta_b[of_b],
+                tris_a,
+                bvh_a,
+                op,
+                false,
+                f64::INFINITY,
+                &NO_FROZEN,
+                arr,
+                &mut out,
+            );
+            out
+        });
 
-        let (mut m, bad) = assemble_clean_mesh(out_tris, &self.tag_table, &self.color_srcs, op_id, &self.frozen);
+        let (mut m, bad) = assemble_clean_mesh(&parts, &self.tag_table, &self.color_srcs, op_id, &self.frozen);
         self.set_output_metadata(&mut m, Some(b));
         (m, bad)
     }
@@ -2588,7 +2577,7 @@ fn pinched_vertex_count_faces<'a>(
             }
         }
     }
-    wedges.sort_unstable();
+    sort_by_vertex(&mut wedges, |&(v, _, _)| v);
     let mut pinched = 0;
     let mut i = 0;
     while i < wedges.len() {
@@ -2822,7 +2811,7 @@ fn split_touching_solids(mesh: &mut PolyMesh) -> bool {
             keys.push((((lo as u64) << 32) | hi as u64, base[fi] + k as u32));
         }
     }
-    keys.sort_unstable();
+    sort_by_vertex(&mut keys, |&(edge, _)| (edge >> 32) as usize);
     let he_verts = |h: u32| -> (usize, usize) {
         let fi = he_face[h as usize] as usize;
         let f = &mesh.faces[fi].verts;
@@ -3027,19 +3016,20 @@ fn coincident_vertex_mask(mesh: &PolyMesh) -> Vec<bool> {
 }
 
 fn assemble_clean_mesh(
-    out_tris: Vec<OutTri>,
+    parts: &[Vec<OutTri>],
     tag_table: &[(SmallVec<[Tag; 2]>, u32)],
     color_srcs: &[ColorSrc],
     fallback_op_id: u32,
     fz: &Frozen,
 ) -> (PolyMesh, usize) {
     let mut m = PolyMesh::new();
-    m.verts.reserve(out_tris.len() + 4);
-    m.faces.reserve(out_tris.len());
+    let n_tris: usize = parts.iter().map(Vec::len).sum();
+    m.verts.reserve(n_tris + 4);
+    m.faces.reserve(n_tris);
     // Pre-collapse bit-identical `[u64; 3]` vertex positions as triangles are unpacked (canonical
     // `plane_meet_point` and `long_edge_points` emit exact shared endpoints across edges, shrinking
     // `weld_and_clean`'s input vertex count ~5-6x while preserving first-seen vertex ordering).
-    let cap = (out_tris.len() * 2).next_power_of_two().max(64);
+    let cap = (n_tris * 2).next_power_of_two().max(64);
     let mask = cap - 1;
     let mut exact_slots: Vec<u32> = vec![u32::MAX; cap];
     let hash_bits = |k: [u64; 3]| -> usize {
@@ -3069,7 +3059,7 @@ fn assemble_clean_mesh(
     };
     // Stash `ot.tag_idx` in `f.op_id` while running weld/cancel/T-junction/simplify so zero heap
     // `String` tag clones occur for intermediate or collapsed faces; materialize tags once at end.
-    for ot in out_tris {
+    for ot in parts.iter().flatten() {
         let i0 = intern_vert(ot.v[0], &mut m.verts);
         let i1 = intern_vert(ot.v[1], &mut m.verts);
         let i2 = intern_vert(ot.v[2], &mut m.verts);
@@ -3394,7 +3384,7 @@ fn unfold_coplanar_slivers(
                 edge_inc.push(((lo << 32) | hi, fi as u32, ei as u8));
             }
         }
-        edge_inc.sort_unstable();
+        sort_by_vertex(&mut edge_inc, |&(edge, _, _)| (edge >> 32) as usize);
         let has_edge = |u: usize, v: usize| -> bool {
             let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
             let ek = (lo << 32) | hi;
@@ -3616,7 +3606,7 @@ fn delaunay_flip_coplanar(mesh: &mut PolyMesh, pinned: &[bool]) -> bool {
             }
         }
     }
-    edge_inc.sort_unstable();
+    sort_by_vertex(&mut edge_inc, |&(edge, _)| (edge >> 32) as usize);
 
     let n_he = nf * 3;
     let mut twin: Vec<u32> = vec![u32::MAX; n_he];
@@ -4125,7 +4115,7 @@ fn count_bad_edges(mesh: &PolyMesh, fz: &Frozen) -> usize {
             }
         }
     }
-    sort_edge_keys(&mut edges, 32);
+    sort_by_vertex(&mut edges, |&key| (key >> 32) as usize);
     let mut bad = 0usize;
     let mut i = 0;
     let m = edges.len();
@@ -4227,7 +4217,7 @@ fn sorted_undirected_edges(mesh: &PolyMesh) -> Vec<u64> {
             }
         }
     }
-    sort_edge_keys(&mut edges, 32);
+    sort_by_vertex(&mut edges, |&key| (key >> 32) as usize);
     edges
 }
 
@@ -5021,40 +5011,43 @@ fn prune_folded_flaps(mesh: &mut PolyMesh, fz: &Frozen) {
     }
 }
 
-/// Fast manifold + consistent-winding check (returns number of bad undirected/unoriented edges).
-/// Sorts edge keys whose bits from `shift` up hold a vertex index. Same result as
-/// `sort_unstable`, but as a counting sort on that index plus tiny per-bucket sorts: O(V + E)
-/// instead of O(E log E) for the edge passes that run on every cleanup step.
-fn sort_edge_keys(keys: &mut Vec<u64>, shift: u32) {
-    let n_keys = keys.len();
-    let n_buckets = keys.iter().map(|&k| (k >> shift) as usize).max().map_or(0, |m| m + 1);
-    if n_keys < 256 || n_buckets > n_keys.saturating_mul(4) {
-        keys.sort_unstable();
+/// Sort records about a mesh by the vertex that leads their order (`vertex` must not decrease from
+/// one record to the next in sorted order). Same result as `sort_unstable`, but as a counting sort
+/// on that vertex plus tiny per-vertex sorts: O(V + E) instead of O(E log E) for the edge passes
+/// that run on every cleanup step.
+fn sort_by_vertex<T: Copy + Ord>(items: &mut Vec<T>, vertex: impl Fn(&T) -> usize) {
+    let n_items = items.len();
+    let n_buckets = items.iter().map(&vertex).max().map_or(0, |m| m + 1);
+    if n_items < 256 || n_buckets > n_items.saturating_mul(4) {
+        items.sort_unstable();
         return;
     }
-    let mut start = vec![0u32; n_buckets + 1];
-    for &k in keys.iter() {
-        start[(k >> shift) as usize + 1] += 1;
+    // Each entry first holds where its bucket starts, and where it ends once all are placed.
+    let mut fill = vec![0u32; n_buckets + 1];
+    for item in items.iter() {
+        fill[vertex(item) + 1] += 1;
     }
     for b in 0..n_buckets {
-        start[b + 1] += start[b];
+        fill[b + 1] += fill[b];
     }
-    let mut fill = start.clone();
-    let mut out = vec![0u64; n_keys];
-    for &k in keys.iter() {
-        let slot = &mut fill[(k >> shift) as usize];
-        out[*slot as usize] = k;
+    let mut out = vec![items[0]; n_items];
+    for item in items.iter() {
+        let slot = &mut fill[vertex(item)];
+        out[*slot as usize] = *item;
         *slot += 1;
     }
-    for b in 0..n_buckets {
-        let (lo, hi) = (start[b] as usize, start[b + 1] as usize);
-        if hi - lo > 1 {
-            out[lo..hi].sort_unstable();
+    let mut start = 0;
+    for &end in &fill[..n_buckets] {
+        let bucket = &mut out[start..end as usize];
+        if bucket.len() > 1 {
+            bucket.sort_unstable();
         }
+        start = end as usize;
     }
-    *keys = out;
+    *items = out;
 }
 
+/// Fast manifold + consistent-winding check (returns number of bad undirected/unoriented edges).
 fn count_bad_or_unoriented_edges(mesh: &PolyMesh, fz: &Frozen) -> usize {
     if mesh.faces.is_empty() {
         return 1;
@@ -5077,7 +5070,7 @@ fn count_bad_or_unoriented_edges(mesh: &PolyMesh, fz: &Frozen) -> usize {
             }
         }
     }
-    sort_edge_keys(&mut half_edges, 33);
+    sort_by_vertex(&mut half_edges, |&key| (key >> 33) as usize);
     let mut bad = 0usize;
     let mut i = 0;
     let m = half_edges.len();
@@ -5971,9 +5964,17 @@ fn min_dist_mesh_to_segment(mesh: &PolyMesh, seg_a: Vec3, seg_b: Vec3) -> f64 {
     let ab2 = ab.len_sq();
     let sample_steps = 16usize;
     let mut best_d2 = f64::INFINITY;
+    let (seg_min, seg_max) = (seg_a.min(seg_b), seg_a.max(seg_b));
     for fi in 0..mesh.faces.len() {
         for [i0, i1, i2] in mesh.triangulate_face(fi) {
             let tri = [mesh.verts[i0], mesh.verts[i1], mesh.verts[i2]];
+            // The gap between the bounds, a little less than the distance to allow for rounding.
+            let above = tri[0].min(tri[1]).min(tri[2]) - seg_max;
+            let below = seg_min - tri[0].max(tri[1]).max(tri[2]);
+            let gap = above.max(below).max(Vec3::ZERO);
+            if gap.len_sq() * (1.0 - 1e-9) > best_d2 {
+                continue;
+            }
             // Sample segment endpoints + intermediate stations, plus project triangle vertices onto segment.
             for k in 0..=sample_steps {
                 let t = (k as f64) / (sample_steps as f64);
@@ -6927,7 +6928,7 @@ fn bad_edges_near_frozen(mesh: &PolyMesh, fz: &Frozen) -> bool {
             }
         }
     }
-    sort_edge_keys(&mut half_edges, 33);
+    sort_by_vertex(&mut half_edges, |&key| (key >> 33) as usize);
     let frozen_pts: Vec<Vec3> = fz
         .keys
         .iter()

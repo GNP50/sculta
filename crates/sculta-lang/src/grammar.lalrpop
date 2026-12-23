@@ -13,10 +13,10 @@ extern {
     type Location = u32;
     type Error = String;
 
-    enum Token {
-        name => Token::Name(<Name>),
-        num => Token::Num(<f64>),
-        text => Token::Str(<Arc<str>>),
+    enum &'t Token {
+        name => Token::Name(<&'t Name>),
+        num => Token::Num(<&'t f64>),
+        text => Token::Str(<&'t Arc<str>>),
         "def" => Token::Def,
         "assert" => Token::Assert,
         "if" => Token::If,
@@ -37,24 +37,24 @@ extern {
         "->" => Token::Arrow,
         "|" => Token::Pipe,
         "**" => Token::StarStar,
-        cmp => Token::Cmp(<CmpOp>),
-        sum => Token::Sum(<ArithOp>),
-        product => Token::Product(<ArithOp>),
+        cmp => Token::Cmp(<&'t CmpOp>),
+        sum => Token::Sum(<&'t ArithOp>),
+        product => Token::Product(<&'t ArithOp>),
     }
 }
 
 pub Stmt: Stmt = <at:@L> <kind:StmtKind> => Stmt { line: syntax::pos(toks, at).line as usize, kind };
 
 StmtKind: StmtKind = {
-    <target:name> "=" <value:Expr> => StmtKind::Assign { target, value },
+    <target:name> "=" <value:Expr> => StmtKind::Assign { target: target.clone(), value },
     "def" <name:name> "(" <params:List<Param>> ")" "=" <at:@L> <body:Expr> => {
-        StmtKind::Def { name, function: Arc::new(Function { params, body, level: syntax::pos(toks, at).level }) }
+        StmtKind::Def { name: name.clone(), function: Arc::new(Function { params, body, level: syntax::pos(toks, at).level }) }
     },
     "assert" <check:Expr> <message:("," <Expr>)?> => StmtKind::Assert(Box::new(Assert { <> })),
     Expr => StmtKind::Expr(<>),
 };
 
-Param: Param = <name:name> <default:("=" <Expr>)?> => Param { <> };
+Param: Param = <name:name> <default:("=" <Expr>)?> => Param { name: name.clone(), default };
 
 List<T>: Vec<T> = {
     <mut all:(<T> ",")*> <last:T?> => {
@@ -73,8 +73,8 @@ Expr: Expr = {
 };
 
 LambdaParams: Vec<Name> = {
-    name => vec![<>],
-    "lambda(" <List<name>> ")",
+    name => vec![<>.clone()],
+    "lambda(" <names:List<name>> ")" => names.into_iter().cloned().collect(),
 };
 
 Ternary<P>: Expr = {
@@ -82,11 +82,13 @@ Ternary<P>: Expr = {
     Or<P>,
 };
 
+#[inline]
 Or<P>: Expr = {
     <first:And<P>> <rest:("or" <And<P>>)+> => Expr::Or(syntax::prepend(first, rest)),
     And<P>,
 };
 
+#[inline]
 And<P>: Expr = {
     <first:Not<P>> <rest:("and" <Not<P>>)+> => Expr::And(syntax::prepend(first, rest)),
     Not<P>,
@@ -95,7 +97,7 @@ And<P>: Expr = {
 Not<P>: Expr = {
     "not" <Not<P>> => Expr::Not(Box::new(<>)),
     <a:P> <at:@L> <op:cmp> <b:P> => {
-        Expr::Compare(Box::new(Compare { op, line: syntax::pos(toks, at).line, sides: [a, b] }))
+        Expr::Compare(Box::new(Compare { op: *op, line: syntax::pos(toks, at).line, sides: [a, b] }))
     },
     P,
 };
@@ -105,7 +107,7 @@ Piped: Expr = {
     Sum,
 };
 
-Operand<O, T>: (ArithOp, u32, Expr) = <at:@L> <op:O> <value:T> => (op, syntax::pos(toks, at).line, value);
+Operand<O, T>: (ArithOp, u32, Expr) = <at:@L> <op:O> <value:T> => (*op, syntax::pos(toks, at).line, value);
 
 Sum: Expr = {
     <first:Product> <rest:Operand<sum, Product>+> => syntax::arith(first, rest),
@@ -118,11 +120,12 @@ Product: Expr = {
 };
 
 Unary: Expr = {
-    <at:@L> <op:sum> <value:Unary> => syntax::sign(op, syntax::pos(toks, at).line, value),
+    <at:@L> <op:sum> <value:Unary> => syntax::sign(*op, syntax::pos(toks, at).line, value),
     <a:Postfix> <at:@L> "**" <b:Unary> => syntax::power(a, syntax::pos(toks, at).line, b),
     Postfix,
 };
 
+#[inline]
 Postfix: Expr = {
     <base:Atom> <steps:IndexStep+> => Expr::Index(Box::new(Index { base, steps })),
     Atom,
@@ -131,12 +134,12 @@ Postfix: Expr = {
 IndexStep: IndexStep = {
     <line:@L> "[" <at:Expr?> "]" => IndexStep { line: syntax::pos(toks, line).line, at, slice: None },
     <line:@L> "[" <at:Expr?> ":" <stop:Expr?> <step:(":" <Expr?>)?> "]" => {
-        IndexStep { line: syntax::pos(toks, line).line, at, slice: Some((stop, step.flatten())) }
+        IndexStep { line: syntax::pos(toks, line).line, at, slice: Some(Box::new((stop, step.flatten()))) }
     },
 };
 
 Atom: Expr = {
-    num => Expr::Literal(Val::Num(<>)),
+    num => Expr::Literal(Val::Num(*<>)),
     text => Expr::Literal(Val::Str(<>.to_string())),
     <at:@L> <name:name> => syntax::name(name, syntax::pos(toks, at).line),
     Call => Expr::Call(Box::new(<>)),
@@ -169,6 +172,6 @@ Targets: Targets = {
 Call: Call = <at:@L> <name:name> "(" <args:List<Arg>> ")" =>? syntax::call(name, args, syntax::pos(toks, at));
 
 Arg: Arg = {
-    <at:@L> <key:name> "=" <value:Expr> => Arg { key: Some(key), line: syntax::pos(toks, at).line, value },
+    <at:@L> <key:name> "=" <value:Expr> => Arg { key: Some(key.clone()), line: syntax::pos(toks, at).line, value },
     <at:@L> <value:Expr> => Arg { key: None, line: syntax::pos(toks, at).line, value },
 };

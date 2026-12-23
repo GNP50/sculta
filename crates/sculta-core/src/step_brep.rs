@@ -16,10 +16,14 @@ use crate::analytic::{
     intersection_tangent, ortho_ref_dir, project_2_surfaces, snap_3_surfaces, AnalyticSurface,
     SurfaceRef,
 };
+use crate::fasthash::{map_with_capacity, FastMap};
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
+
+/// Table keyed by a directed edge `(from, to)`.
+type EdgeMap<V> = FastMap<(usize, usize), V>;
 
 /// Metadata returned when emitting one `MANIFOLD_SOLID_BREP` solid into STEP.
 pub(crate) struct StepSolidInfo {
@@ -401,6 +405,7 @@ pub(crate) fn append_analytic_step_solid(
     // 1. Canonicalize equivalent oriented surfaces (merges coplanar planes & coincident quadrics
     //    from distinct CSG operands into single B-Rep faces).
     let mut canon_surfs: Vec<AnalyticSurface> = Vec::new();
+    let (mut canon_planes, mut canon_quadrics): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
     let mut canon_map: HashMap<(u32, bool), SurfaceRef> = HashMap::new();
     let mut canonicalize = |sr: SurfaceRef| -> Option<SurfaceRef> {
         if let Some(&mapped) = canon_map.get(&(sr.id, sr.same_sense)) {
@@ -410,19 +415,21 @@ pub(crate) fn append_analytic_step_solid(
         if !s.is_valid() {
             return None;
         }
-        for (idx, existing) in canon_surfs.iter().enumerate() {
-            if matches!(s, AnalyticSurface::Plane { .. })
-                && existing.same_oriented_plane(true, &s, sr.same_sense, merge_tol)
-            {
-                let mapped = SurfaceRef::new(idx as u32, true);
-                canon_map.insert((sr.id, sr.same_sense), mapped);
-                return Some(mapped);
+        // A plane only ever matches a plane and a quadric a quadric, so search one list.
+        let is_plane = matches!(s, AnalyticSurface::Plane { .. });
+        let same_kind = if is_plane { &mut canon_planes } else { &mut canon_quadrics };
+        let found = same_kind.iter().copied().find(|&idx| {
+            let existing = &canon_surfs[idx as usize];
+            if is_plane {
+                existing.same_oriented_plane(true, &s, sr.same_sense, merge_tol)
+            } else {
+                existing.same_oriented_quadric(true, &s, true, merge_tol)
             }
-            if existing.same_oriented_quadric(true, &s, true, merge_tol) {
-                let mapped = SurfaceRef::new(idx as u32, sr.same_sense);
-                canon_map.insert((sr.id, sr.same_sense), mapped);
-                return Some(mapped);
-            }
+        });
+        if let Some(idx) = found {
+            let mapped = SurfaceRef::new(idx, is_plane || sr.same_sense);
+            canon_map.insert((sr.id, sr.same_sense), mapped);
+            return Some(mapped);
         }
         // Normalize Plane so stored normal matches its effective outward orientation (`same_sense = true`).
         let (stored, sense) = match s {
@@ -444,6 +451,7 @@ pub(crate) fn append_analytic_step_solid(
             _ => (s, sr.same_sense),
         };
         let new_id = canon_surfs.len() as u32;
+        same_kind.push(new_id);
         canon_surfs.push(stored);
         let mapped = SurfaceRef::new(new_id, sense);
         canon_map.insert((sr.id, sr.same_sense), mapped);
@@ -510,7 +518,7 @@ pub(crate) fn append_analytic_step_solid(
 
     // 3. Build manifold half-edge table: every directed edge `(u, v)` must appear once with a
     //    unique opposite twin `(v, u)`. Non-manifold/open meshes fall back to faceted STEP.
-    let mut half_edge_tri: HashMap<(usize, usize), usize> = HashMap::with_capacity(tris.len() * 3);
+    let mut half_edge_tri: EdgeMap<usize> = map_with_capacity(tris.len() * 3);
     for (ti, t) in tris.iter().enumerate() {
         for k in 0..3 {
             let u = t.v[k];
@@ -782,7 +790,7 @@ pub(crate) fn append_analytic_step_solid(
     // 8. Deduplicate directed chains into canonical undirected B-Rep edges shared by twin regions.
     //    Key a directed chain by `(first_half_edge)` and match against its exact reverse twin
     //    `(last_v, second_to_last_v)`!
-    let mut he_to_edge: HashMap<(usize, usize), (usize, bool)> = HashMap::new();
+    let mut he_to_edge: EdgeMap<(usize, bool)> = EdgeMap::default();
     let mut brep_edges: Vec<BRepEdge> = Vec::new();
     let mut reg_oriented_chains: Vec<Vec<(usize, bool, usize, usize)>> =
         vec![Vec::new(); regions.len()];
@@ -1110,7 +1118,7 @@ fn dominant_region_mat(region_tris: &[usize], tris: &[WorkTri]) -> u16 {
 /// until hitting the outgoing boundary half-edge `(v -> w)` of `rl`.
 fn trace_fan_next(
     tris: &[WorkTri],
-    half_edge_tri: &HashMap<(usize, usize), usize>,
+    half_edge_tri: &EdgeMap<usize>,
     tri_region: &[usize],
     rl: usize,
     mut u: usize,
@@ -1153,13 +1161,13 @@ fn assemble_region_loops(
     snapped_vert: &HashMap<usize, Vec3>,
     mesh: &PolyMesh,
     tris: &[WorkTri],
-    half_edge_tri: &HashMap<(usize, usize), usize>,
+    half_edge_tri: &EdgeMap<usize>,
     tri_region: &[usize],
 ) -> Option<Vec<BRepLoop>> {
     let n = dir_chains.len();
     let mut used = vec![false; n];
     // Map `(first_vert, second_vert)` -> chain index for exact fan-driven continuation at pinch verts.
-    let mut start_he_to_chain: HashMap<(usize, usize), usize> = HashMap::with_capacity(n);
+    let mut start_he_to_chain: EdgeMap<usize> = map_with_capacity(n);
     for (ci, ch) in dir_chains.iter().enumerate() {
         start_he_to_chain.insert((ch.verts[0], ch.verts[1]), ci);
     }

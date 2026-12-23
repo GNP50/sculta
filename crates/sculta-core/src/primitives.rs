@@ -1,6 +1,7 @@
 //! Watertight, manifold, semantically tagged primitive & procedural generators.
 //! All primitives follow Z-up right-handed coordinates with exact outward winding.
 
+use crate::sorting::SharedSort as _;
 use crate::analytic::{AnalyticSurface, SurfaceRef, MIN_ANALYTIC_CURVED_SEGS};
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
@@ -1734,7 +1735,7 @@ pub fn make_loft_interp(
         }
     }
     let mut ordered = sections.to_vec();
-    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ordered.sort_shared_by(|a, b| a.0.total_cmp(&b.0));
     if let Some(pair) = ordered.windows(2).find(|pair| pair[0].0 == pair[1].0) {
         return Err(format!(
             "loft requires distinct section elevations (z={} is repeated)",

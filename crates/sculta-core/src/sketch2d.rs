@@ -4,6 +4,7 @@
 //! All primitives return clean counter-clockwise (CCW) closed 2D loops `Vec<(f64, f64)>`
 //! directly usable in `extrude2d`, `sweep`, `loft`, and `revolve`.
 
+use crate::sorting::SharedSort as _;
 use crate::curves::make_extrude_2d_with_holes;
 use crate::mesh::PolyMesh;
 use crate::primitives::make_extrude_2d;
@@ -615,7 +616,7 @@ fn resolve_self_intersections_2d(
             point_in_loop_2d(p, orig_ccw) || winding_number_2d(p, raw) > 0
         }
     };
-    let loops = extract_arrangement_loops(&segs, classify);
+    let loops = extract_arrangement_loops(&segs, &classify);
     if inward {
         loops
             .into_iter()
@@ -671,10 +672,7 @@ fn project_pt_on_seg_param(p: Pt2, a: Pt2, b: Pt2, eps: f64) -> Option<f64> {
 /// Splits all input segments at pairwise crossings and T-junctions, deduplicates vertices/edges,
 /// keeps directed half-edges where `classify(left) == true && classify(right) == false`,
 /// and traces closed loops (CCW outer boundaries, CW inner holes).
-fn extract_arrangement_loops<F>(raw_segs: &[(Pt2, Pt2)], classify: F) -> Vec<Vec<Pt2>>
-where
-    F: Fn(Pt2) -> bool,
-{
+fn extract_arrangement_loops(raw_segs: &[(Pt2, Pt2)], classify: &dyn Fn(Pt2) -> bool) -> Vec<Vec<Pt2>> {
     if raw_segs.is_empty() {
         return Vec::new();
     }
@@ -759,7 +757,7 @@ where
 
     let mut undir_edges: BTreeMap<(usize, usize), ()> = BTreeMap::new();
     for (seg, ts) in raw_segs.iter().zip(splits.iter_mut()) {
-        ts.sort_by(f64::total_cmp);
+        ts.sort_shared_by(f64::total_cmp);
         let (a, b) = *seg;
         for w in ts.windows(2) {
             if w[1] - w[0] < 1e-10 {
@@ -874,7 +872,7 @@ where
     }
 
     // Sort outer loops (positive area, largest first) before holes (negative area).
-    loops.sort_by(|a, b| {
+    loops.sort_shared_by(|a, b| {
         let sa = signed_area_2d(a);
         let sb = signed_area_2d(b);
         let a_outer = sa > 0.0;
@@ -917,7 +915,7 @@ pub fn boolean_2d(
             segs.push((lp[i], lp[(i + 1) % lp.len()]));
         }
     }
-    let loops = extract_arrangement_loops(&segs, |p| {
+    let loops = extract_arrangement_loops(&segs, &|p| {
         let ia = point_in_region_2d(p, &clean_a);
         let ib = point_in_region_2d(p, &clean_b);
         match op {
@@ -1128,7 +1126,7 @@ pub fn clip_grid_on_region_2d(
         segs.push(((ua, vj + hw), (ub, vj + hw)));
     }
 
-    let loops = extract_arrangement_loops(&segs, |p| {
+    let loops = extract_arrangement_loops(&segs, &|p| {
         if !point_in_region_2d(p, &clean_region) {
             return false;
         }

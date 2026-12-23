@@ -9,6 +9,7 @@
 //! 5. Connected-component BFS winding propagation & outward orientation
 //! 6. Newell-plane ear-clipping boundary hole filling
 
+use crate::sorting::SharedSort as _;
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
@@ -290,7 +291,7 @@ pub fn repair_mesh(mesh: &PolyMesh, opts: &RepairOptions) -> (PolyMesh, RepairRe
                     }
                 }
                 if !splits.is_empty() {
-                    splits.sort_by(|x, y| x.0.total_cmp(&y.0));
+                    splits.sort_shared_by(|x, y| x.0.total_cmp(&y.0));
                     for (_, bv) in splits {
                         if updated.last().copied() != Some(bv) {
                             updated.push(bv);
@@ -345,7 +346,7 @@ pub fn repair_mesh(mesh: &PolyMesh, opts: &RepairOptions) -> (PolyMesh, RepairRe
                     })
                     .count()
             };
-            live.sort_by(|&a, &b| {
+            live.sort_shared_by(|&a, &b| {
                 let fa = free_edge_count(a);
                 let fb = free_edge_count(b);
                 fa.cmp(&fb).then_with(|| {

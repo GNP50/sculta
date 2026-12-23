@@ -156,18 +156,28 @@ impl Bvh4 {
 
     /// Build a 4-wide [`Bvh4`] over `len` primitives using `aabb_of(i)` and `center_key_of(i)`
     /// (which may be any positive scalar multiple of the centroid, e.g. `v0 + v1 + v2` or `min + max`).
+    ///
+    /// Boxes and centers are evaluated once per primitive up front, so one compiled builder serves
+    /// every caller.
     pub fn build(
         len: usize,
         aabb_of: impl Fn(usize) -> Aabb,
         center_key_of: impl Fn(usize) -> Vec3,
     ) -> Self {
+        let aabbs: Vec<Aabb> = (0..len).map(aabb_of).collect();
+        let centers: Vec<Vec3> = (0..len).map(center_key_of).collect();
+        Self::build_from(&aabbs, &centers)
+    }
+
+    fn build_from(aabbs: &[Aabb], centers: &[Vec3]) -> Self {
+        let len = aabbs.len();
         if len == 0 {
             return Self::empty();
         }
         let mut indices: Vec<u32> = (0..len as u32).collect();
         let mut nodes: Vec<BvhNode4> = Vec::with_capacity(len / 8 + 2);
         let (_, root_aabb) =
-            Self::build_rec(&mut nodes, &mut indices, 0, len, &aabb_of, &center_key_of);
+            Self::build_rec(&mut nodes, &mut indices, 0, len, aabbs, centers);
         let f32_dist_safe = aabb_fits_f32(&root_aabb);
         Self {
             nodes,
@@ -181,12 +191,12 @@ impl Bvh4 {
         indices: &mut [u32],
         start: usize,
         end: usize,
-        center_key_of: &impl Fn(usize) -> Vec3,
+        centers: &[Vec3],
     ) -> usize {
         let mut cmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
         let mut cmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for &idx in &indices[start..end] {
-            let c = center_key_of(idx as usize);
+            let c = centers[idx as usize];
             cmin = cmin.min(c);
             cmax = cmax.max(c);
         }
@@ -200,8 +210,8 @@ impl Bvh4 {
         };
         let mid = start + (end - start) / 2;
         indices[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
-            let ca = center_key_of(a as usize);
-            let cb = center_key_of(b as usize);
+            let ca = centers[a as usize];
+            let cb = centers[b as usize];
             let (va, vb) = match axis {
                 0 => (ca.x, cb.x),
                 1 => (ca.y, cb.y),
@@ -212,10 +222,10 @@ impl Bvh4 {
         mid
     }
 
-    fn range_aabb(indices: &[u32], start: usize, end: usize, aabb_of: &impl Fn(usize) -> Aabb) -> Aabb {
+    fn range_aabb(indices: &[u32], start: usize, end: usize, aabbs: &[Aabb]) -> Aabb {
         let mut bb = Aabb::empty();
         for &idx in &indices[start..end] {
-            let tbb = aabb_of(idx as usize);
+            let tbb = aabbs[idx as usize];
             bb.min = bb.min.min(tbb.min);
             bb.max = bb.max.max(tbb.max);
         }
@@ -227,8 +237,8 @@ impl Bvh4 {
         indices: &mut [u32],
         start: usize,
         end: usize,
-        aabb_of: &impl Fn(usize) -> Aabb,
-        center_key_of: &impl Fn(usize) -> Vec3,
+        aabbs: &[Aabb],
+        centers: &[Vec3],
     ) -> (u32, Aabb) {
         let node_idx = nodes.len() as u32;
         nodes.push(BvhNode4::EMPTY);
@@ -240,16 +250,16 @@ impl Bvh4 {
                 ranges.push((start + k, start + k + 1));
             }
         } else {
-            let mid = Self::partition_2way(indices, start, end, center_key_of);
+            let mid = Self::partition_2way(indices, start, end, centers);
             if mid - start >= 2 {
-                let lm = Self::partition_2way(indices, start, mid, center_key_of);
+                let lm = Self::partition_2way(indices, start, mid, centers);
                 ranges.push((start, lm));
                 ranges.push((lm, mid));
             } else {
                 ranges.push((start, mid));
             }
             if end - mid >= 2 {
-                let rm = Self::partition_2way(indices, mid, end, center_key_of);
+                let rm = Self::partition_2way(indices, mid, end, centers);
                 ranges.push((mid, rm));
                 ranges.push((rm, end));
             } else {
@@ -264,10 +274,10 @@ impl Bvh4 {
             let child_bb = if len <= MAX_LEAF_SIZE {
                 node.child[lane] = lo as u32;
                 node.count[lane] = len as u32;
-                Self::range_aabb(indices, lo, hi, aabb_of)
+                Self::range_aabb(indices, lo, hi, aabbs)
             } else {
                 let (c_idx, c_bb) =
-                    Self::build_rec(nodes, indices, lo, hi, aabb_of, center_key_of);
+                    Self::build_rec(nodes, indices, lo, hi, aabbs, centers);
                 node.child[lane] = c_idx;
                 node.count[lane] = 0;
                 c_bb
@@ -831,7 +841,7 @@ impl Bvh4 {
 
             // Push farthest internal children first so the closest child pops next, re-filtering
             // against any `*best_d2` improvement discovered in sibling leaves above.
-            internal.sort_by(|a, b| b.1.total_cmp(&a.1));
+            sort_farthest_first(&mut internal);
             for (c, lb) in internal {
                 if if allow_equal {
                     lb <= *best_d2
@@ -969,12 +979,24 @@ impl Bvh4 {
                     internal.push((c, lb));
                 }
             }
-            internal.sort_by(|a, b| b.1.total_cmp(&a.1));
+            sort_farthest_first(&mut internal);
             for (c, lb) in internal {
                 if lb <= *best_t {
                     stack.push((c, lb));
                 }
             }
+        }
+    }
+}
+
+/// Stable descending sort of at most four `(child, lower bound)` entries.
+#[inline]
+fn sort_farthest_first(lanes: &mut [(u32, f64)]) {
+    for i in 1..lanes.len() {
+        let mut j = i;
+        while j > 0 && lanes[j].1.total_cmp(&lanes[j - 1].1).is_gt() {
+            lanes.swap(j, j - 1);
+            j -= 1;
         }
     }
 }

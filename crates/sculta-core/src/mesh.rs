@@ -1,6 +1,7 @@
 //! Polyhedral B-Rep mesh with double-precision vertices, half-edge adjacency queries,
 //! persistent topological lineage, and semantic face tags.
 
+use crate::sorting::SharedSort as _;
 use crate::analytic::{AnalyticSurface, SurfaceRef};
 use crate::math::{Aabb, Vec3};
 use serde::{Deserialize, Serialize};
@@ -587,6 +588,55 @@ pub struct PlanarTriangleJoin {
     pub corners: [(usize, usize); 4],
 }
 
+/// Undirected edge -> incident faces as one flat table: entries `(higher vertex, face)` bucketed by
+/// the edge's lower vertex. Same content as [`EdgeAdjacency::edge_faces`] without hashing.
+struct EdgeFaceTable {
+    ptr: Vec<u32>,
+    entries: Vec<(u32, u32)>,
+}
+
+impl EdgeFaceTable {
+    fn build(mesh: &PolyMesh) -> Self {
+        let edges = || {
+            mesh.faces.iter().enumerate().flat_map(|(fi, f)| {
+                let n = f.verts.len();
+                (0..n).filter_map(move |i| {
+                    let (u, v) = (f.verts[i], f.verts[(i + 1) % n]);
+                    (u != v).then(|| (u.min(v), u.max(v) as u32, fi as u32))
+                })
+            })
+        };
+        let nv = mesh.verts.len();
+        let mut ptr = vec![0u32; nv + 1];
+        for (lo, _, _) in edges() {
+            ptr[lo + 1] += 1;
+        }
+        for i in 0..nv {
+            ptr[i + 1] += ptr[i];
+        }
+        let mut fill = ptr.clone();
+        let mut entries = vec![(0u32, 0u32); ptr[nv] as usize];
+        for (lo, hi, fi) in edges() {
+            entries[fill[lo] as usize] = (hi, fi);
+            fill[lo] += 1;
+        }
+        // Ordering by `(higher vertex, face)` keeps each edge's faces in face order.
+        for w in ptr.windows(2) {
+            entries[w[0] as usize..w[1] as usize].sort_unstable();
+        }
+        Self { ptr, entries }
+    }
+
+    /// `(higher vertex, face)` entries of edge `(u, v)`, in face order.
+    fn faces_of(&self, u: usize, v: usize) -> &[(u32, u32)] {
+        let (lo, hi) = (u.min(v), u.max(v) as u32);
+        let bucket = &self.entries[self.ptr[lo] as usize..self.ptr[lo + 1] as usize];
+        let start = bucket.partition_point(|e| e.0 < hi);
+        let len = bucket[start..].iter().take_while(|e| e.0 == hi).count();
+        &bucket[start..start + len]
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolyMesh {
     pub verts: Vec<Vec3>,
@@ -916,7 +966,7 @@ impl PolyMesh {
             ));
         }
 
-        candidates.sort_by(|(a0, p0), (a1, p1)| {
+        candidates.sort_shared_by(|(a0, p0), (a1, p1)| {
             a0.total_cmp(a1)
                 .then_with(|| p0.faces.cmp(&p1.faces))
                 .then_with(|| p0.verts.cmp(&p1.verts))
@@ -1119,7 +1169,7 @@ impl PolyMesh {
         // CAD shading normals.
         let (face_eff_n, face_eff_area): (Vec<Vec3>, Vec<f64>) =
             if any_weighted && any_smooth && nf > 0 {
-                let adj = self.build_adjacency();
+                let edges = EdgeFaceTable::build(self);
                 let mut cid = vec![usize::MAX; nf];
                 let mut c_area: Vec<f64> = Vec::new();
                 let mut c_nrm: Vec<Vec3> = Vec::new();
@@ -1156,18 +1206,16 @@ impl PolyMesh {
                         let verts = &self.faces[cur].verts;
                         let m = verts.len();
                         for i in 0..m {
-                            let ek = edge_key(verts[i], verts[(i + 1) % m]);
-                            if let Some(inc) = adj.edge_faces.get(&ek) {
-                                for &nb in inc {
-                                    if cid[nb] == usize::MAX
-                                        && face_span_id[nb] == sid_seed
-                                        && is_bevel_face[nb] == bev_seed
-                                        && face_n[nb].len_sq() > 1e-18
-                                        && n_seed.dot(face_n[nb]) >= 1.0 - 1e-6
-                                    {
-                                        cid[nb] = id;
-                                        queue.push(nb);
-                                    }
+                            for &(_, nb) in edges.faces_of(verts[i], verts[(i + 1) % m]) {
+                                let nb = nb as usize;
+                                if cid[nb] == usize::MAX
+                                    && face_span_id[nb] == sid_seed
+                                    && is_bevel_face[nb] == bev_seed
+                                    && face_n[nb].len_sq() > 1e-18
+                                    && n_seed.dot(face_n[nb]) >= 1.0 - 1e-6
+                                {
+                                    cid[nb] = id;
+                                    queue.push(nb);
                                 }
                             }
                         }
@@ -2198,7 +2246,11 @@ impl PolyMesh {
         for (s, c) in by_ptr {
             *by_name.entry(s).or_insert(0) += c;
         }
-        by_name.into_iter().map(|(t, c)| (t.to_string(), c)).collect()
+        let mut histogram = BTreeMap::new();
+        for (t, c) in by_name {
+            histogram.insert(t.to_string(), c);
+        }
+        histogram
     }
 }
 

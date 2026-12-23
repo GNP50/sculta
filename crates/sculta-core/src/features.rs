@@ -4,6 +4,7 @@
 //! `.glb`, `.obj`, and `.stl` meshes) so AI agents can query mounting planes, cylindrical
 //! bores/bosses, symmetry, and wall thickness without blind coordinate guesswork.
 
+use crate::sorting::SharedSort as _;
 use crate::analytic::AnalyticSurface;
 use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
@@ -465,6 +466,93 @@ fn segment_coplanar_patches(
     (patches, patch_of_face)
 }
 
+/// Faces of one oriented analytic cylinder, in face order.
+pub(crate) struct CylinderFaces {
+    pub(crate) surf: AnalyticSurface,
+    pub(crate) same_sense: bool,
+    pub(crate) faces: Vec<usize>,
+}
+
+/// Group faces by canonical oriented analytic cylinder (merges CSG-split pieces of the same
+/// bore/boss).
+pub(crate) fn group_cylinder_faces(
+    mesh: &PolyMesh,
+    face_ok: &dyn Fn(usize) -> bool,
+    merge_tol: f64,
+) -> Vec<CylinderFaces> {
+    let mut groups: Vec<CylinderFaces> = Vec::new();
+    // Many faces share one surface record: match each record against the groups only once.
+    let mut group_of: HashMap<(u32, bool), usize> = HashMap::new();
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let Some(sr) = f.surface.filter(|_| face_ok(fi)) else {
+            continue;
+        };
+        if let Some(&gi) = group_of.get(&(sr.id, sr.same_sense)) {
+            groups[gi].faces.push(fi);
+            continue;
+        }
+        let Some(&surf) = mesh.surfaces.get(sr.id as usize) else {
+            continue;
+        };
+        if !matches!(surf, AnalyticSurface::Cylinder { .. }) || !surf.is_valid() {
+            continue;
+        }
+        let gi = groups
+            .iter()
+            .position(|g| {
+                g.surf
+                    .same_oriented_quadric(g.same_sense, &surf, sr.same_sense, merge_tol)
+            })
+            .unwrap_or(groups.len());
+        if gi == groups.len() {
+            groups.push(CylinderFaces {
+                surf,
+                same_sense: sr.same_sense,
+                faces: Vec::new(),
+            });
+        }
+        groups[gi].faces.push(fi);
+        group_of.insert((sr.id, sr.same_sense), gi);
+    }
+    groups
+}
+
+/// Extent of `faces` along `axis`. `None` with fewer than 6 vertices or when a vertex left the
+/// cylinder (guards against deformed meshes).
+pub(crate) fn cylinder_axial_span(
+    mesh: &PolyMesh,
+    faces: &[usize],
+    origin: Vec3,
+    axis: Vec3,
+    radius: f64,
+    diag: f64,
+) -> Option<(f64, f64)> {
+    let mut vert_ids: Vec<usize> = Vec::new();
+    for &fi in faces {
+        vert_ids.extend_from_slice(&mesh.faces[fi].verts);
+    }
+    vert_ids.sort_unstable();
+    vert_ids.dedup();
+    if vert_ids.len() < 6 {
+        return None;
+    }
+    let max_tol = (0.04 * radius).max(1e-4 * diag);
+    let mut t_min = f64::INFINITY;
+    let mut t_max = f64::NEG_INFINITY;
+    for &vi in &vert_ids {
+        let p = mesh.verts[vi];
+        let d = p - origin;
+        let t = p.dot(axis);
+        let radial = (d - axis * d.dot(axis)).len();
+        if (radial - radius).abs() > max_tol {
+            return None;
+        }
+        t_min = t_min.min(t);
+        t_max = t_max.max(t);
+    }
+    Some((t_min, t_max))
+}
+
 fn detect_analytic_cylinders(
     mesh: &PolyMesh,
     patch_of_face: &[Option<usize>],
@@ -478,38 +566,7 @@ fn detect_analytic_cylinders(
     }
     let merge_tol = (1e-4 * diag).max(1e-7);
 
-    // Group faces by canonical oriented analytic cylinder (merges CSG-split pieces of the same bore/boss).
-    struct AnalyticCylGroup {
-        surf: AnalyticSurface,
-        same_sense: bool,
-        faces: Vec<usize>,
-    }
-    let mut groups: Vec<AnalyticCylGroup> = Vec::new();
-
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        if !face_valid[fi] {
-            continue;
-        }
-        let Some(sr) = f.surface else { continue };
-        let Some(&surf) = mesh.surfaces.get(sr.id as usize) else {
-            continue;
-        };
-        if !matches!(surf, AnalyticSurface::Cylinder { .. }) || !surf.is_valid() {
-            continue;
-        }
-        if let Some(g) = groups.iter_mut().find(|g| {
-            g.surf
-                .same_oriented_quadric(g.same_sense, &surf, sr.same_sense, merge_tol)
-        }) {
-            g.faces.push(fi);
-        } else {
-            groups.push(AnalyticCylGroup {
-                surf,
-                same_sense: sr.same_sense,
-                faces: vec![fi],
-            });
-        }
-    }
+    let groups = group_cylinder_faces(mesh, &|fi| face_valid[fi], merge_tol);
 
     let mut out = Vec::new();
     for g in groups {
@@ -530,35 +587,12 @@ fn detect_analytic_cylinders(
         let u = ref_v.cross(axis).normalized();
         let v = axis.cross(u);
 
-        let mut vert_ids: Vec<usize> = Vec::new();
-        for &fi in &g.faces {
-            vert_ids.extend_from_slice(&mesh.faces[fi].verts);
-        }
-        vert_ids.sort_unstable();
-        vert_ids.dedup();
-        if vert_ids.len() < 6 {
+        let Some((t_min, t_max)) = cylinder_axial_span(mesh, &g.faces, origin, axis, radius, diag)
+        else {
             continue;
-        }
-
-        // Verify vertices still conform to the analytic cylinder (guards against deformed meshes).
-        let max_tol = (0.04 * radius).max(1e-4 * diag);
-        let mut t_min = f64::INFINITY;
-        let mut t_max = f64::NEG_INFINITY;
-        let mut valid_geom = true;
-        for &vi in &vert_ids {
-            let p = mesh.verts[vi];
-            let d = p - origin;
-            let t = p.dot(axis);
-            let radial = (d - axis * d.dot(axis)).len();
-            if (radial - radius).abs() > max_tol {
-                valid_geom = false;
-                break;
-            }
-            t_min = t_min.min(t);
-            t_max = t_max.max(t);
-        }
+        };
         let height = t_max - t_min;
-        if !valid_geom || !height.is_finite() || height <= 1e-5 * diag {
+        if !height.is_finite() || height <= 1e-5 * diag {
             continue;
         }
 
@@ -571,7 +605,7 @@ fn detect_analytic_cylinders(
                 d.dot(v).atan2(d.dot(u))
             })
             .collect();
-        angles.sort_by(|a, b| a.total_cmp(b));
+        angles.sort_shared_by(|a, b| a.total_cmp(b));
         let mut gaps: Vec<f64> = Vec::with_capacity(angles.len());
         for i in 0..angles.len() {
             let gap = if i + 1 < angles.len() {
@@ -581,7 +615,7 @@ fn detect_analytic_cylinders(
             };
             gaps.push(gap.max(0.0));
         }
-        gaps.sort_by(|a, b| a.total_cmp(b));
+        gaps.sort_shared_by(|a, b| a.total_cmp(b));
         let max_gap = *gaps.last().unwrap_or(&std::f64::consts::TAU);
         let med_gap = gaps[gaps.len() / 2];
         let is_full_ring = max_gap <= 52.0_f64.to_radians() && max_gap <= (1.6 * med_gap).max(1e-6);
@@ -794,7 +828,7 @@ fn detect_cylinders(
                 (c.dot(v) - cy).atan2(c.dot(u) - cx)
             })
             .collect();
-        angles.sort_by(|a, b| a.total_cmp(b));
+        angles.sort_shared_by(|a, b| a.total_cmp(b));
         let mut gaps: Vec<f64> = Vec::with_capacity(angles.len());
         for i in 0..angles.len() {
             let gap = if i + 1 < angles.len() {
@@ -804,7 +838,7 @@ fn detect_cylinders(
             };
             gaps.push(gap.max(0.0));
         }
-        gaps.sort_by(|a, b| a.total_cmp(b));
+        gaps.sort_shared_by(|a, b| a.total_cmp(b));
         let max_gap = *gaps.last().unwrap_or(&std::f64::consts::TAU);
         let med_gap = gaps[gaps.len() / 2];
         let is_full_ring = max_gap <= 52.0_f64.to_radians() && max_gap <= (1.6 * med_gap).max(1e-6);
@@ -940,7 +974,7 @@ fn detect_cylinders(
     }
 
     // Deterministic sort: bores before bosses, then descending radius, then coordinates.
-    cylinders.sort_by(|a, b| {
+    cylinders.sort_shared_by(|a, b| {
         let ka = if a.kind == "bore" { 0 } else { 1 };
         let kb = if b.kind == "bore" { 0 } else { 1 };
         ka.cmp(&kb)
@@ -1249,7 +1283,7 @@ fn estimate_wall_thickness(
     if valid_faces.is_empty() {
         return None;
     }
-    valid_faces.sort_by(|&a, &b| face_a[b].total_cmp(&face_a[a]).then_with(|| a.cmp(&b)));
+    valid_faces.sort_shared_by(|&a, &b| face_a[b].total_cmp(&face_a[a]).then_with(|| a.cmp(&b)));
 
     let max_rays = if tris.len() > 20_000 { 64 } else { 128 };
     let mut sample_faces: Vec<usize> = Vec::with_capacity(max_rays);
@@ -1293,7 +1327,7 @@ fn estimate_wall_thickness(
     if distances.is_empty() {
         return None;
     }
-    distances.sort_by(|a, b| a.total_cmp(b));
+    distances.sort_shared_by(|a, b| a.total_cmp(b));
     let quantile = |q: f64| -> f64 {
         let n = distances.len();
         if n == 1 {
@@ -1400,7 +1434,7 @@ pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
             }
         })
         .collect();
-    planes.sort_by(|a, b| {
+    planes.sort_shared_by(|a, b| {
         b.area
             .total_cmp(&a.area)
             .then_with(|| a.orientation.cmp(&b.orientation))

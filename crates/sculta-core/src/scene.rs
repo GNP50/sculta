@@ -1,6 +1,7 @@
 //! Transactional multi-part modeling scene with O(1) copy-on-write snapshots,
 //! automatic topological invariant checks, and a compact (~100-token) LLM observation channel.
 
+use crate::sorting::SharedSort as _;
 use crate::boolean::{
     boolean_op_certified, tool_nudge_warning, with_tool_nudge_report, BoolOp, OverlapCheck,
     ToolNudge, BOOLEAN_APPROXIMATE_CODE,
@@ -339,26 +340,8 @@ impl Scene {
             }
             let diag = mesh.aabb().size().len().max(1e-9);
             let merge_tol = (1e-4 * diag).max(1e-7);
-            let mut groups: Vec<(crate::analytic::AnalyticSurface, bool, Vec<usize>)> = Vec::new();
-            for (fi, f) in mesh.faces.iter().enumerate() {
-                let Some(sr) = f.surface else { continue };
-                let Some(&surf) = mesh.surfaces.get(sr.id as usize) else {
-                    continue;
-                };
-                if !matches!(surf, crate::analytic::AnalyticSurface::Cylinder { .. })
-                    || !surf.is_valid()
-                {
-                    continue;
-                }
-                if let Some(g) = groups.iter_mut().find(|g| {
-                    g.0.same_oriented_quadric(g.1, &surf, sr.same_sense, merge_tol)
-                }) {
-                    g.2.push(fi);
-                } else {
-                    groups.push((surf, sr.same_sense, vec![fi]));
-                }
-            }
-            for (surf, same_sense, faces) in groups {
+            let groups = crate::features::group_cylinder_faces(mesh, &|_| true, merge_tol);
+            for crate::features::CylinderFaces { surf, same_sense, faces } in groups {
                 let crate::analytic::AnalyticSurface::Cylinder {
                     origin,
                     axis,
@@ -1826,10 +1809,11 @@ impl Scene {
 
     /// Snapshot cached `MeshInvariants` for all named parts without recomputing.
     pub fn invariants_map(&self) -> BTreeMap<String, MeshInvariants> {
-        self.parts
-            .iter()
-            .map(|(name, entry)| (name.clone(), entry.inv.clone()))
-            .collect()
+        let mut map = BTreeMap::new();
+        for (name, entry) in &self.parts {
+            map.insert(name.clone(), entry.inv.clone());
+        }
+        map
     }
 
     fn capture_snapshot(&self) -> SceneSnapshot {
@@ -2210,7 +2194,7 @@ impl Scene {
         name: impl Into<String>,
         mesh: PolyMesh,
     ) -> Result<MeshInvariants, SceneError> {
-        self.set_part_certified(name, mesh, None)
+        self.set_named_part(name.into(), mesh, None, (None, None))
     }
 
     /// Insert or replace `name` when the caller just produced `mesh` with known `(si_ok, manifold_ok)`
@@ -2222,7 +2206,7 @@ impl Scene {
         mesh: PolyMesh,
         known_certs: Option<(bool, bool)>,
     ) -> Result<MeshInvariants, SceneError> {
-        self.set_part_with_checks(name, mesh, known_certs, (None, None))
+        self.set_named_part(name.into(), mesh, known_certs, (None, None))
     }
 
     /// Like [`set_part_certified`], also seeding cached `(overlap, self_ix)` verdicts carried from
@@ -2231,12 +2215,22 @@ impl Scene {
     pub fn set_part_with_checks(
         &mut self,
         name: impl Into<String>,
+        mesh: PolyMesh,
+        known_certs: Option<(bool, bool)>,
+        known_checks: (Option<OverlapCheck>, Option<OverlapCheck>),
+    ) -> Result<MeshInvariants, SceneError> {
+        self.set_named_part(name.into(), mesh, known_certs, known_checks)
+    }
+
+    // Not generic over the name, so the body is compiled once. Same for the helpers below.
+    fn set_named_part(
+        &mut self,
+        name: String,
         mut mesh: PolyMesh,
         known_certs: Option<(bool, bool)>,
         known_checks: (Option<OverlapCheck>, Option<OverlapCheck>),
     ) -> Result<MeshInvariants, SceneError> {
         self.require_unperturbed_session()?;
-        let name = name.into();
         if let Some(set) = self.instance_set_with_node(&name) {
             return Err(SceneError::OpFailed(format!(
                 "part '{name}' has the name of a node of instance set '{set}'. \
@@ -2429,12 +2423,10 @@ impl Scene {
     // A rotated instance can have a tighter box than its transformed prototype AABB.
     // Visit its vertices once and share the result across all interested ancestors.
     fn group_transforms(&self) -> BTreeMap<&str, Trs> {
-        let mut frames: BTreeMap<_, _> = self
-            .meta
-            .group_frames
-            .iter()
-            .map(|(path, frame)| (path.as_str(), *frame))
-            .collect();
+        let mut frames = BTreeMap::new();
+        for (path, frame) in self.meta.group_frames.iter() {
+            frames.insert(path.as_str(), *frame);
+        }
         if self.meta.group_pivots.is_empty() {
             return frames;
         }
@@ -2481,7 +2473,10 @@ impl Scene {
     /// Assign a hierarchical slash-separated group path (e.g. `"pavilion/drum"`) to an existing part
     /// or instance set. Used by glTF scene export to build clean parent/child node hierarchies.
     pub fn set_part_group(&mut self, name: &str, group: impl AsRef<str>) -> Result<(), SceneError> {
-        let clean = Self::group_path(group.as_ref());
+        self.set_clean_part_group(name, Self::group_path(group.as_ref()))
+    }
+
+    fn set_clean_part_group(&mut self, name: &str, clean: String) -> Result<(), SceneError> {
         let mut found = false;
         if self.parts.contains_key(name) {
             self.meta.consumed_operands.remove(name);
@@ -2519,12 +2514,21 @@ impl Scene {
     pub fn add_instances(
         &mut self,
         name: impl Into<String>,
+        proto: PolyMesh,
+        transforms: Vec<Trs>,
+        group: Option<String>,
+    ) -> Result<usize, SceneError> {
+        self.add_named_instances(name.into(), proto, transforms, group)
+    }
+
+    fn add_named_instances(
+        &mut self,
+        name: String,
         mut proto: PolyMesh,
         transforms: Vec<Trs>,
         group: Option<String>,
     ) -> Result<usize, SceneError> {
         self.require_unperturbed_session()?;
-        let name = name.into();
         if transforms.is_empty() {
             return Err(SceneError::OpFailed(format!(
                 "inst '{name}' requires at least 1 transform"
@@ -3510,7 +3514,7 @@ impl Scene {
                 });
             }
         }
-        entries.sort_by(|a, b| {
+        entries.sort_shared_by(|a, b| {
             a.bounds
                 .min
                 .x
@@ -3573,7 +3577,7 @@ impl Scene {
                 }
             }
         }
-        candidate_pairs.sort_by(|&(i1, j1), &(i2, j2)| {
+        candidate_pairs.sort_shared_by(|&(i1, j1), &(i2, j2)| {
             entries[i1]
                 .name
                 .cmp(entries[i2].name)

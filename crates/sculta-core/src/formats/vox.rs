@@ -5,6 +5,7 @@
 //! - Export voxelizes any `PolyMesh` via Z-ray parity scanline fill into a bounded grid
 //!   (max axis up to 128, default 32) with quantized `RGBA` palette colors.
 
+use crate::sorting::SharedSort as _;
 use super::{
     ensure_outward_winding_if_closed, exact_position_key, representative_color, MAX_IMPORT_BYTES,
     MAX_IMPORT_FACES,
@@ -396,7 +397,7 @@ pub fn write_vox_bytes(mesh: &PolyMesh, max_axis: usize) -> Result<Vec<u8>, Stri
                     hits.push((zh, ci));
                 }
             }
-            hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+            hits.sort_shared_by(|a, b| a.0.total_cmp(&b.0));
             for iz in 0..nz {
                 let pz = bb.min.z + (iz as f64 + 0.5) * step;
                 let below = hits.partition_point(|&(z, _)| z < pz);

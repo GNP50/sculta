@@ -3,6 +3,7 @@
 //! faces directly so welding triangle fragments cannot erase a thin overlap.
 
 use super::{split_touching_solids, Aabb, BoolOp, ColorSrc, Face, NormFrame, PolyMesh, SurfaceRef, Vec3};
+use crate::sorting::SharedSort;
 
 /// Both diagonals of a rectangular face have equal length. Starting each
 /// quad one corner later flips the triangulator's tie break without moving
@@ -52,7 +53,7 @@ fn keep_face(out: &mut PolyMesh, source: &Face, verts: &[Vec3], colors: Option<&
                 cuts.push(id);
             }
         }
-        cuts.sort_unstable_by(|&a, &b| {
+        cuts.sort_shared_by(|&a, &b| {
             (out.verts[a] - p)
                 .len_sq()
                 .total_cmp(&(out.verts[b] - p).len_sq())

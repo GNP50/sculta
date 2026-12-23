@@ -3,6 +3,7 @@
 //! - Non-linear deformers: `deform_simple` (bend, twist, taper), `deform_curve`, `deform_lattice`
 //!   with automatic edge pre-subdivision so coarse primitives deform smoothly!
 
+use crate::sorting::SharedSort as _;
 use crate::analytic::SurfaceRef;
 use crate::math::Vec3;
 use crate::mesh::{edge_key, PolyMesh};
@@ -1280,7 +1281,7 @@ pub fn deform_curve_subdivs(
                 }
             }
         }
-        ps.sort_by(f64::total_cmp);
+        ps.sort_shared_by(f64::total_cmp);
         let dedup_tol = 1e-7 * span0;
         let mut deduped: Vec<f64> = Vec::with_capacity(ps.len());
         for q in ps {

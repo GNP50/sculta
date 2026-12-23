@@ -7,6 +7,7 @@
 //! Given 16 fast, invariant geometric features extracted from a `PolyMesh`, the model predicts
 //! expected UV packing quality for 12 diverse `UvPolicy` arms and selects `argmax`.
 
+use crate::sorting::SharedSort as _;
 use crate::math::Vec3;
 use crate::mesh::{EdgeAdjacency, PolyMesh};
 
@@ -301,7 +302,7 @@ pub fn extract_uv_features_cached(
     }
     let ext_v = bb_max - bb_min;
     let mut ext = [ext_v.x.abs(), ext_v.y.abs(), ext_v.z.abs()];
-    ext.sort_by(|a, b| a.total_cmp(b));
+    ext.sort_shared_by(|a, b| a.total_cmp(b));
     let ext_max = ext[2].max(1e-9);
     let aspect_mid = (ext[1] / ext_max).clamp(0.0, 1.0);
     let aspect_min = (ext[0] / ext_max).clamp(0.0, 1.0);

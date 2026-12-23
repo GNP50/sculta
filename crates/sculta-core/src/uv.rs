@@ -4,6 +4,7 @@
 //! Zero external crates; populates `Face::uvs` directly for non-overlapping `[0, 1]^2`
 //! game-engine / baking-ready `TEXCOORD_0` export in glTF 2.0.
 
+use crate::sorting::SharedSort as _;
 use crate::analytic::{ortho_ref_dir, AnalyticSurface};
 use crate::math::Vec3;
 use crate::mesh::{edge_key, EdgeAdjacency, PolyMesh};
@@ -135,7 +136,7 @@ fn segment_charts(
 
     // Seed flood-fill from largest-area faces first so major surfaces claim coherent charts
     let mut seed_order: Vec<usize> = (0..nf).filter(|&fi| !is_claimed(fi)).collect();
-    seed_order.sort_by(|&a, &b| face_a[b].total_cmp(&face_a[a]).then_with(|| a.cmp(&b)));
+    seed_order.sort_shared_by(|&a, &b| face_a[b].total_cmp(&face_a[a]).then_with(|| a.cmp(&b)));
 
     let mut face_chart = vec![usize::MAX; nf];
     let mut raw_charts: Vec<Vec<usize>> = Vec::new();
@@ -499,7 +500,7 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
             init_uv[pin0] = p0_uv;
             init_uv[pin1] = p1_uv;
 
-            let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(tris.len() * 32 + nf_dof);
+            let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(tris.len() * 72 + nf_dof);
             let mut atb = vec![0.0f64; nf_dof];
 
             for &[i0, i1, i2] in &tris {
@@ -559,30 +560,54 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
             for r in 0..nf_dof {
                 triplets.push((r as u32, r as u32, 1e-9));
             }
-            // Stable sort preserves exact triangle accumulation order for every `(row, col)` entry.
-            triplets.sort_by_key(|&(r, c, _)| ((r as u64) << 32) | (c as u64));
+            // Bucket by row, keeping triangle order inside each row, then accumulate columns through
+            // a dense scratch: every `(row, col)` sum adds its terms in exact triangle order.
+            let mut fill = vec![0usize; nf_dof + 1];
+            for &(r, _, _) in &triplets {
+                fill[r as usize + 1] += 1;
+            }
+            for r in 0..nf_dof {
+                fill[r + 1] += fill[r];
+            }
+            let row_start = fill.clone();
+            let mut by_row: Vec<(u32, f64)> = vec![(0, 0.0); triplets.len()];
+            for &(r, c, v) in &triplets {
+                let slot = &mut fill[r as usize];
+                by_row[*slot] = (c, v);
+                *slot += 1;
+            }
+            drop(triplets);
 
             let mut inv_diag = vec![1.0f64; nf_dof];
             let mut row_ptr = vec![0usize; nf_dof + 1];
             let mut col_idx = Vec::with_capacity(nf_dof * 8);
             let mut row_val = Vec::with_capacity(nf_dof * 8);
-            let mut ti = 0usize;
-            while ti < triplets.len() {
-                let (r, c, mut sum) = triplets[ti];
-                ti += 1;
-                while ti < triplets.len() && triplets[ti].0 == r && triplets[ti].1 == c {
-                    sum += triplets[ti].2;
-                    ti += 1;
-                }
-                if r == c {
-                    inv_diag[r as usize] = 1.0 / sum;
-                }
-                col_idx.push(c as usize);
-                row_val.push(sum);
-                row_ptr[r as usize + 1] += 1;
-            }
+            // `acc[c]` is valid for the current row only when `acc_row[c] == r`.
+            let mut acc = vec![0.0f64; nf_dof];
+            let mut acc_row = vec![u32::MAX; nf_dof];
+            let mut row_cols: Vec<u32> = Vec::with_capacity(64);
             for r in 0..nf_dof {
-                row_ptr[r + 1] += row_ptr[r];
+                row_cols.clear();
+                for &(c, v) in &by_row[row_start[r]..row_start[r + 1]] {
+                    let ci = c as usize;
+                    if acc_row[ci] == r as u32 {
+                        acc[ci] += v;
+                    } else {
+                        acc_row[ci] = r as u32;
+                        acc[ci] = v;
+                        row_cols.push(c);
+                    }
+                }
+                row_cols.sort_unstable();
+                for &c in &row_cols {
+                    let sum = acc[c as usize];
+                    if c as usize == r {
+                        inv_diag[r] = 1.0 / sum;
+                    }
+                    col_idx.push(c);
+                    row_val.push(sum);
+                }
+                row_ptr[r + 1] = col_idx.len();
             }
             let mut x = vec![0.0f64; nf_dof];
             for (fi, &vi) in free_verts.iter().enumerate() {
@@ -591,12 +616,12 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
             }
             let mut ap = vec![0.0f64; nf_dof];
             let matvec_into = |v: &[f64], y: &mut [f64]| {
-                for r in 0..nf_dof {
+                for (out, w) in y.iter_mut().zip(row_ptr.windows(2)) {
                     let mut s = 0.0;
-                    for idx in row_ptr[r]..row_ptr[r + 1] {
-                        s += row_val[idx] * v[col_idx[idx]];
+                    for (&a, &c) in row_val[w[0]..w[1]].iter().zip(&col_idx[w[0]..w[1]]) {
+                        s += a * v[c as usize];
                     }
-                    y[r] = s;
+                    *out = s;
                 }
             };
 
@@ -700,7 +725,7 @@ fn orient_and_normalize_chart(
     bad_tris: usize,
 ) -> Chart {
     let mut pts: Vec<[f64; 2]> = uvs.clone();
-    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    pts.sort_shared_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
     pts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-11 && (a[1] - b[1]).abs() < 1e-11);
     let cross2 = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| -> f64 {
         (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
@@ -1962,7 +1987,7 @@ fn try_unwrap_quad_grid_component(
 
     if corners.len() == 4 {
         // Case A: Open `R x C` curved quad sheet
-        corners.sort_by_key(|&h| (he_orig(h), he_dest(h)));
+        corners.sort_shared_by_key(|&h| (he_orig(h), he_dest(h)));
         let h00 = corners[0];
         let mut row0 = Vec::new();
         let mut cur = Some(h00);
@@ -2486,22 +2511,22 @@ fn try_pack_single(
 fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy) -> Option<Vec<(f64, f64, bool)>> {
     let n = sizes.len();
     let mut ord_max: Vec<usize> = (0..n).collect();
-    ord_max.sort_by(|&a, &b| {
+    ord_max.sort_shared_by(|&a, &b| {
         sizes[b].0.max(sizes[b].1).total_cmp(&sizes[a].0.max(sizes[a].1))
             .then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
     });
     let mut ord_area: Vec<usize> = (0..n).collect();
-    ord_area.sort_by(|&a, &b| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)));
+    ord_area.sort_shared_by(|&a, &b| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)));
     let mut ord_perim: Vec<usize> = (0..n).collect();
-    ord_perim.sort_by(|&a, &b| (sizes[b].0 + sizes[b].1).total_cmp(&(sizes[a].0 + sizes[a].1)));
+    ord_perim.sort_shared_by(|&a, &b| (sizes[b].0 + sizes[b].1).total_cmp(&(sizes[a].0 + sizes[a].1)));
 
     let mut ord_diff: Vec<usize> = (0..n).collect();
-    ord_diff.sort_by(|&a, &b| {
+    ord_diff.sort_shared_by(|&a, &b| {
         (sizes[b].0 - sizes[b].1).abs().total_cmp(&(sizes[a].0 - sizes[a].1).abs())
             .then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
     });
     let mut ord_min: Vec<usize> = (0..n).collect();
-    ord_min.sort_by(|&a, &b| {
+    ord_min.sort_shared_by(|&a, &b| {
         sizes[b]
             .0
             .min(sizes[b].1)
@@ -2514,7 +2539,7 @@ fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy
             })
     });
     let mut ord_ratio: Vec<usize> = (0..n).collect();
-    ord_ratio.sort_by(|&a, &b| {
+    ord_ratio.sort_shared_by(|&a, &b| {
         let ra = sizes[a].0.max(sizes[a].1) / sizes[a].0.min(sizes[a].1).max(1e-6);
         let rb = sizes[b].0.max(sizes[b].1) / sizes[b].0.min(sizes[b].1).max(1e-6);
         rb.total_cmp(&ra).then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
@@ -2970,7 +2995,7 @@ fn unwrap_lscm_inner(
             let mut best_children: Option<(f64, Vec<Vec<usize>>)> = None;
             let split_pad_weight: f64 = 0.0050;
             let mut cands = generate_cut_candidates(&ch, &prep.face_a, ch_bb, area3, fill, depth, min_child_faces);
-            cands.sort_by_key(|a| std::cmp::Reverse(a.score));
+            cands.sort_shared_by_key(|a| std::cmp::Reverse(a.score));
 
             let eval_limit = if oracle_out.is_some() { cands.len() } else { cands.len().min(3) };
             let mut oracle_cands = if oracle_out.is_some() {

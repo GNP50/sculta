@@ -1,5 +1,6 @@
 //! Automatic post-operation topological & geometric invariant checker.
 
+use crate::sorting::SharedSort as _;
 use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
 use serde::{Deserialize, Serialize};
@@ -943,7 +944,7 @@ pub(crate) fn lint_part(
         });
     }
     let mut dims = inv.size;
-    dims.sort_by(|a, b| a.total_cmp(b));
+    dims.sort_shared_by(|a, b| a.total_cmp(b));
     let diag = (dims[0] * dims[0] + dims[1] * dims[1] + dims[2] * dims[2]).sqrt();
     if diag > 1e-12 && inv.surface_area > 1e-18 {
         let wall_proxy = (2.0 * inv.volume / inv.surface_area) / diag;

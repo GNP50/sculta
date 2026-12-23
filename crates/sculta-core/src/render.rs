@@ -5,6 +5,7 @@
 //! overlays, and a zero-dependency pure-Rust PNG encoder (for VLM visual inspection without
 //! needing a GPU, X11/Wayland, or Blender).
 
+use crate::sorting::SharedSort as _;
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use crate::simd::F32x4;
@@ -2912,7 +2913,7 @@ fn emit_view_feature_callouts(
         return;
     }
     // Sort deterministically: largest diameter first, then (u, v).
-    aligned.sort_by(|a, b| {
+    aligned.sort_shared_by(|a, b| {
         b.diameter
             .total_cmp(&a.diameter)
             .then_with(|| a.u.total_cmp(&b.u))

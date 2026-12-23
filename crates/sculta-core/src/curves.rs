@@ -3,6 +3,7 @@
 //! - 2D polygon extrusion with arbitrary inner holes (mutual-visibility bridge + ear-clipping)
 //! - Variable-scale & twist 3D rail sweep (`make_sweep_advanced`)
 
+use crate::sorting::SharedSort as _;
 use crate::analytic::{AnalyticSurface, SurfaceRef};
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
@@ -355,7 +356,7 @@ pub(crate) fn triangulate_polygon_with_holes_2d(
             Some((hi, best_j, p.0))
         })
         .collect();
-    hole_order.sort_by(|a, b| b.2.total_cmp(&a.2));
+    hole_order.sort_shared_by(|a, b| b.2.total_cmp(&a.2));
 
     let all_holes: Vec<&[(f64, f64)]> = holes.iter().map(|(p, _)| p.as_slice()).collect();
     let mut pending: Vec<usize> = hole_order.iter().map(|h| h.0).collect();
@@ -536,7 +537,7 @@ pub fn make_extrude_2d_with_holes(
             Some((hi, best_j, p.0))
         })
         .collect();
-    hole_order.sort_by(|a, b| b.2.total_cmp(&a.2));
+    hole_order.sort_shared_by(|a, b| b.2.total_cmp(&a.2));
 
     let mut stitched_pts: Vec<(f64, f64)> = outer.clone();
     let mut stitched_top: Vec<usize> = top_loops[0].clone();

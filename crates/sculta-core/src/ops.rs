@@ -2,6 +2,7 @@
 //! Includes: extrude, inset, bevel (exact circular/chamfer fillets + general polyhedral bevel),
 //! Catmull-Clark subdivision, shell/hollow, mirror, linear/radial/grid arrays, and relational placement.
 
+use crate::sorting::SharedSort as _;
 use crate::analytic::{AnalyticSurface, SurfaceRef};
 pub use crate::bevel_pro::{
     bevel_edge_pairs_clamped, bevel_edge_pairs_profiled, bevel_vertices, bevel_vertices_profile,
@@ -4086,7 +4087,7 @@ fn decimate_to_goal(
     mut index: Option<CollapseIndex>,
 ) -> PolyMesh {
     use std::cmp::Ordering;
-    use std::collections::{BinaryHeap, HashSet};
+    use std::collections::BinaryHeap;
 
     let mut verts = mesh.verts.clone();
     let orig_tris = tris.len();
@@ -4265,7 +4266,7 @@ fn decimate_to_goal(
     };
 
     let mut vert_ver = vec![0u32; verts.len()];
-    let mut seen_edges: HashSet<(usize, usize)> = HashSet::with_capacity(tris.len() * 2);
+    let mut seen_edges = crate::fasthash::set_with_capacity::<(usize, usize)>(tris.len() * 2);
     let mut heap: BinaryHeap<EdgeItem> = BinaryHeap::with_capacity(tris.len() * 2);
 
     for (t, _, _) in &tris {
@@ -4919,7 +4920,7 @@ pub fn imprint_curves_on_faces(
                 if let Some(splits) = edge_splits.get(&(v, u)) {
                     changed = true;
                     let mut ordered = splits.clone();
-                    ordered.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    ordered.sort_shared_by(|a, b| b.0.total_cmp(&a.0));
                     for (t_rev, w) in ordered {
                         new_verts.push(w);
                         let t = 1.0 - t_rev;
@@ -5458,7 +5459,7 @@ fn clip_segments_to_polygon_2d(segs: &[Seg2D], poly: &[(f64, f64)], tol: f64) ->
                 }
             }
         }
-        ts.sort_by(f64::total_cmp);
+        ts.sort_shared_by(f64::total_cmp);
         for w in ts.windows(2) {
             let (t0, t1) = (w[0], w[1]);
             if (t1 - t0) * len <= tol {
@@ -5526,7 +5527,7 @@ fn split_crossing_segments_2d(segs: &[Seg2D], tol: f64) -> Vec<Seg2D> {
     }
     let mut out = Vec::with_capacity(n);
     for (i, ts) in splits.iter_mut().enumerate() {
-        ts.sort_by(f64::total_cmp);
+        ts.sort_shared_by(f64::total_cmp);
         let (a, b) = segs[i];
         let ab = (b.0 - a.0, b.1 - a.1);
         let len = ab.0.hypot(ab.1);

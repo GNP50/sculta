@@ -5,6 +5,7 @@
 
 use crate::analytic::{ortho_ref_dir, AnalyticSurface};
 use crate::bvh4::Bvh4;
+use crate::features::{cylinder_axial_span, group_cylinder_faces};
 use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
 use serde::{Deserialize, Serialize};
@@ -705,36 +706,7 @@ fn extract_analytic_cylinders(mesh: &PolyMesh) -> Vec<AnalyticCylRecord> {
     let diag = bb.size().len().max(1e-9);
     let merge_tol = (1e-4 * diag).max(1e-7);
 
-    struct Group {
-        surf: AnalyticSurface,
-        same_sense: bool,
-        faces: Vec<usize>,
-    }
-    let mut groups: Vec<Group> = Vec::new();
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        if f.verts.len() < 3 {
-            continue;
-        }
-        let Some(sr) = f.surface else { continue };
-        let Some(&surf) = mesh.surfaces.get(sr.id as usize) else {
-            continue;
-        };
-        if !matches!(surf, AnalyticSurface::Cylinder { .. }) || !surf.is_valid() {
-            continue;
-        }
-        if let Some(g) = groups.iter_mut().find(|g| {
-            g.surf
-                .same_oriented_quadric(g.same_sense, &surf, sr.same_sense, merge_tol)
-        }) {
-            g.faces.push(fi);
-        } else {
-            groups.push(Group {
-                surf,
-                same_sense: sr.same_sense,
-                faces: vec![fi],
-            });
-        }
-    }
+    let groups = group_cylinder_faces(mesh, &|fi| mesh.faces[fi].verts.len() >= 3, merge_tol);
 
     let mut out = Vec::new();
     for g in groups {
@@ -751,32 +723,11 @@ fn extract_analytic_cylinders(mesh: &PolyMesh) -> Vec<AnalyticCylRecord> {
             continue;
         }
         let axis = canonical_cyl_axis(raw_axis);
-        let mut vert_ids: Vec<usize> = Vec::new();
-        for &fi in &g.faces {
-            vert_ids.extend_from_slice(&mesh.faces[fi].verts);
-        }
-        vert_ids.sort_unstable();
-        vert_ids.dedup();
-        if vert_ids.len() < 6 {
+        let Some((t_min, t_max)) = cylinder_axial_span(mesh, &g.faces, origin, axis, radius, diag)
+        else {
             continue;
-        }
-        let max_tol = (0.04 * radius).max(1e-4 * diag);
-        let mut t_min = f64::INFINITY;
-        let mut t_max = f64::NEG_INFINITY;
-        let mut valid_geom = true;
-        for &vi in &vert_ids {
-            let p = mesh.verts[vi];
-            let d = p - origin;
-            let t = p.dot(axis);
-            let radial = (d - axis * d.dot(axis)).len();
-            if (radial - radius).abs() > max_tol {
-                valid_geom = false;
-                break;
-            }
-            t_min = t_min.min(t);
-            t_max = t_max.max(t);
-        }
-        if !valid_geom || !(t_max - t_min).is_finite() || t_max - t_min <= 1e-9 {
+        };
+        if !(t_max - t_min).is_finite() || t_max - t_min <= 1e-9 {
             continue;
         }
         // Compute minimum radial distance from cylinder axis to any edge midpoint of `g.faces`

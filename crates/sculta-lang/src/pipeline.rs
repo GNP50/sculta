@@ -10,6 +10,7 @@
 use crate::pipe_expr;
 use sculta_core::boolean::BoolOp;
 use sculta_core::math::{Aabb, Vec3};
+use sculta_core::op_cache::{OpKey, OpKeyBuilder};
 use sculta_core::selector::{EdgeSelector, FaceSelector};
 use sculta_core::{PolyMesh, Scene};
 use std::collections::HashMap;
@@ -346,6 +347,32 @@ pub(crate) enum Val {
 }
 
 impl Val {
+    fn hash_content(&self, key: &mut OpKeyBuilder) {
+        match self {
+            Val::Num(n) => {
+                key.word(1);
+                key.word(n.to_bits());
+            }
+            Val::Bool(b) => key.word(2 | u64::from(*b) << 8),
+            Val::Str(s) => {
+                key.word(3);
+                key.text(s);
+            }
+            Val::BareAxis(s) => {
+                key.word(4);
+                key.text(s);
+            }
+            Val::List(items) => {
+                key.word(5 | (items.len() as u64) << 8);
+                items.iter().for_each(|v| v.hash_content(key));
+            }
+            Val::Mesh(m) => {
+                key.word(6);
+                key.mesh(m);
+            }
+        }
+    }
+
     pub(crate) fn as_num(&self, ctx: &str) -> Result<f64, String> {
         match self {
             Val::Num(n) => Ok(*n),
@@ -4662,6 +4689,11 @@ impl<'a> Parser<'a> {
         kw: HashMap<String, Val>,
         line: usize,
     ) -> Result<CertifiedMesh, String> {
+        let key = self.op_key(&mesh, known_certs, known_checks, op_name, &pos, &kw);
+        if let Some(hit) = key.as_ref().and_then(|k| self.scene.cached_op(k)) {
+            return Ok(hit);
+        }
+        let mark = self.scene.op_mark();
         // Carry cached overlap/self-intersection verdicts (and manifold cert) across similarity
         // transforms (`move`, `rot`, positive uniform `scale`) unless a huge translation could
         // lose enough f64 mantissa bits to collapse a tiny gap (#830).
@@ -4753,8 +4785,49 @@ impl<'a> Parser<'a> {
             if let Err(err) = self.scene.accept_boolean_nudges(&context, target, &events) {
                 return Err(self.map_scene_err(&context, err));
             }
+        } else if let Some(key) = key {
+            self.scene.store_op(key, &mark, &res);
         }
         Ok(res)
+    }
+
+    /// Cache key of a pipe operation, when it is costly and its result depends only on its
+    /// inputs. `None` without a cache.
+    fn op_key(
+        &self,
+        mesh: &PolyMesh,
+        certs: Option<(bool, bool)>,
+        checks: CachedChecks,
+        op_name: &str,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+    ) -> Option<OpKey> {
+        let cacheable = is_boolean_op(op_name)
+            || is_smooth_boolean_op(op_name)
+            || matches!(
+                op_name,
+                "bevel" | "shell" | "extrude" | "inset" | "subsurf" | "subdiv" | "decimate" | "lod"
+                    | "solidify" | "deform" | "unwrap" | "uv" | "repair" | "remesh" | "bisect" | "imprint"
+            );
+        if !cacheable || !self.scene.has_op_cache() {
+            return None;
+        }
+        let mut key = OpKeyBuilder::default();
+        key.text(op_name);
+        // Repair reports by part name, and the face budget turns large results into errors.
+        key.debug(&(certs, checks, self.scene.max_faces_per_part));
+        if op_name == "repair" {
+            key.debug(&self.current_target);
+        }
+        key.mesh(mesh);
+        pos.iter().for_each(|v| v.hash_content(&mut key));
+        let mut names: Vec<&String> = kw.keys().collect();
+        names.sort_unstable();
+        for name in names {
+            key.text(name);
+            kw[name].hash_content(&mut key);
+        }
+        self.scene.op_key(key)
     }
 
     fn apply_boolean_op_certified(

@@ -677,23 +677,23 @@ pub struct PolyMesh {
 /// Two-lane multiply-rotate hasher for [`PolyMesh::geometry_fingerprint`] (deterministic,
 /// platform-independent, no dependency). Not cryptographic: it guards against accidental reuse
 /// of a certificate after an edit, not against adversarially crafted collisions.
-struct GeomHasher {
+pub(crate) struct GeomHasher {
     a: u64,
     b: u64,
 }
 
 impl GeomHasher {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { a: 0x243F_6A88_85A3_08D3, b: 0x1319_8A2E_0370_7344 }
     }
 
     #[inline]
-    fn word(&mut self, x: u64) {
+    pub(crate) fn word(&mut self, x: u64) {
         self.a = (self.a.rotate_left(23) ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         self.b = (self.b ^ x.rotate_left(31)).wrapping_mul(0xC2B2_AE3D_27D4_EB4F).rotate_left(29);
     }
 
-    fn finish(self) -> u128 {
+    pub(crate) fn finish(self) -> u128 {
         let fmix = |mut k: u64| {
             k ^= k >> 33;
             k = k.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
@@ -717,6 +717,101 @@ impl Default for PolyMesh {
 pub const DEFAULT_SMOOTH_ANGLE_DEG: f64 = 35.0;
 
 impl PolyMesh {
+    /// Feed every field to an operation-cache key. `false` when the mesh holds data too large to
+    /// be worth hashing (embedded images). Lists all fields so a new one cannot be forgotten.
+    pub(crate) fn hash_content(&self, key: &mut crate::op_cache::OpKeyBuilder) -> bool {
+        let Self {
+            verts,
+            faces,
+            materials,
+            smooth_angle_deg,
+            weighted_normals,
+            pivot,
+            render_meta,
+            surfaces,
+            placement_count,
+            next_lineage,
+            si_cert,
+            manifold_cert,
+        } = self;
+        key.word(verts.len() as u64);
+        for v in verts {
+            key.word(v.x.to_bits());
+            key.word(v.y.to_bits());
+            key.word(v.z.to_bits());
+        }
+        key.word(faces.len() as u64);
+        let mut last_tags: Option<&[Tag]> = None;
+        for f in faces {
+            let Face {
+                verts,
+                lineage,
+                tags,
+                op_id,
+                mat_id,
+                uvs,
+                colors,
+                surface,
+            } = f;
+            key.word(verts.len() as u64 | (uvs.len() as u64) << 20 | (colors.len() as u64) << 40);
+            for &v in verts {
+                key.word(v as u64);
+            }
+            key.word(*lineage);
+            let op = key.op_id(*op_id);
+            let same_tags = last_tags == Some(tags.as_slice());
+            key.word(op | u64::from(*mat_id) << 32 | u64::from(same_tags) << 63);
+            if !same_tags {
+                key.word(tags.len() as u64);
+                for t in tags {
+                    key.text(t.as_str());
+                }
+                last_tags = Some(tags);
+            }
+            for [u, v] in uvs {
+                key.word(u64::from(u.to_bits()) << 32 | u64::from(v.to_bits()));
+            }
+            for [r, g, b, a] in colors {
+                key.word(u64::from(r.to_bits()) << 32 | u64::from(g.to_bits()));
+                key.word(u64::from(b.to_bits()) << 32 | u64::from(a.to_bits()));
+            }
+            key.word(surface.map_or(u64::MAX, |s| u64::from(s.id) << 1 | u64::from(s.same_sense)));
+        }
+        key.debug(&(smooth_angle_deg, weighted_normals, pivot, render_meta));
+        key.debug(&(placement_count, next_lineage, si_cert, manifold_cert));
+        key.word(surfaces.len() as u64);
+        for s in surfaces {
+            s.hash_content(key);
+        }
+        if materials
+            .iter()
+            .any(|m| m.base_color_tex.is_some() || m.emissive_tex.is_some()) {
+            return false;
+        }
+        key.debug(materials);
+        true
+    }
+
+    /// Approximate heap size, to bound caches.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let per_face = |f: &Face| f.uvs.len() * size_of::<[f32; 2]>() + f.colors.len() * size_of::<[f32; 4]>();
+        self.verts.len() * size_of::<Vec3>()
+            + self.faces.len() * size_of::<Face>()
+            + self.faces.iter().map(per_face).sum::<usize>()
+            + self.surfaces.len() * size_of::<AnalyticSurface>()
+            + self.materials.len() * size_of::<Material>()
+    }
+
+    /// Take over the certificates of `other`, which must have the same geometry.
+    pub(crate) fn copy_certificates(&mut self, other: (Option<u128>, Option<u128>)) {
+        (self.si_cert, self.manifold_cert) = other;
+    }
+
+    pub(crate) fn raw_certificates(&self) -> (Option<u128>, Option<u128>) {
+        (self.si_cert, self.manifold_cert)
+    }
+
     pub fn new() -> Self {
         Self {
             verts: Vec::new(),

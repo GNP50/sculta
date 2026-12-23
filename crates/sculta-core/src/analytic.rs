@@ -777,6 +777,28 @@ impl AnalyticSurface {
     }
 
     /// Apply a similarity transform around `pivot`: `p' = pivot + R * ((p - pivot) * sc) + shift`.
+    pub(crate) fn hash_content(&self, key: &mut crate::op_cache::OpKeyBuilder) {
+        let (kind, vecs, a, b) = match *self {
+            Self::Plane { origin, normal, ref_dir } => (0, [origin, normal, ref_dir], 0.0, 0.0),
+            Self::Cylinder { origin, axis, ref_dir, radius } => (1, [origin, axis, ref_dir], radius, 0.0),
+            Self::Cone { origin, axis, ref_dir, base_radius, semi_angle } => {
+                (2, [origin, axis, ref_dir], base_radius, semi_angle)
+            }
+            Self::Sphere { center, axis, ref_dir, radius } => (3, [center, axis, ref_dir], radius, 0.0),
+            Self::Torus { center, axis, ref_dir, major_radius, minor_radius } => {
+                (4, [center, axis, ref_dir], major_radius, minor_radius)
+            }
+        };
+        key.word(kind);
+        for v in vecs {
+            for c in v.to_array() {
+                key.word(c.to_bits());
+            }
+        }
+        key.word(a.to_bits());
+        key.word(b.to_bits());
+    }
+
     #[must_use]
     pub fn similarity_transformed(
         &self,

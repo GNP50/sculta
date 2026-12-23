@@ -622,7 +622,7 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
                     // A fresh scene keeps the --root limit on load()/import().
                     let roots = scene.fs_import_roots().to_vec();
                     let allow = scene.allow_fs_import;
-                    *scene = Scene::new();
+                    *scene = scene.fresh_with_same_cache();
                     scene.set_fs_import_roots(roots);
                     scene.allow_fs_import = allow;
                     "OK scene reset".into()
@@ -824,6 +824,9 @@ fn start_inside_roots(roots: &[PathBuf], log_path: &mut Option<PathBuf>) -> Resu
     std::env::set_current_dir(first).map_err(|e| format!("cannot enter --root '{}': {e}", first.display()))
 }
 
+/// Meshes kept from earlier operations of the session.
+const OP_CACHE_BYTES: usize = 32 << 20;
+
 fn main() {
     let mut log_path = parse_log_path_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_LOG").ok());
     // A blank, bare or missing --root stops the server: dropping it would start with no limit.
@@ -842,6 +845,10 @@ fn main() {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut scene = Scene::new();
+    // Agents resend a whole script for every small edit: recompute only what changed.
+    if std::env::var_os("SCULTA_OP_CACHE").is_none_or(|v| v != "0") {
+        scene.enable_op_cache(OP_CACHE_BYTES);
+    }
     scene.set_fs_import_roots(roots);
     let mut rec_seq: u64 = 0;
     let mut journal_warning_shown = false;

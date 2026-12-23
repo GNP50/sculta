@@ -16,6 +16,7 @@ use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::invariants::{DisplayVolume, MeshInvariants};
 use crate::math::{Aabb, Vec3};
 use crate::mesh::{Pivot, PolyMesh};
+use crate::op_cache::{OpCache, OpKey, OpKeyBuilder, PartVerdict};
 use crate::ops;
 use crate::primitives;
 use crate::selector::{EdgeSelector, FaceSelector};
@@ -23,7 +24,7 @@ use crate::units::Unit;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use thiserror::Error;
 
 /// What to do about overlapping shells. Only `mirror`, `array` and `radial` take `union=`.
@@ -48,16 +49,42 @@ pub enum SceneError {
     InvariantViolation { part: String, reason: String },
 }
 
+/// Result mesh, certificates and `(overlap, self_ix)` verdicts of an operation.
+#[doc(hidden)]
+pub type OpResult = (
+    PolyMesh,
+    Option<(bool, bool)>,
+    (Option<OverlapCheck>, Option<OverlapCheck>),
+);
+
+/// See [`Scene::op_mark`].
+#[doc(hidden)]
+pub struct OpMark {
+    op_counter: u32,
+    notes: usize,
+    warnings: usize,
+}
+
 #[derive(Debug)]
 struct CachedPart {
     mesh: Arc<PolyMesh>,
     inv: MeshInvariants,
     certs: (bool, bool),
+    checks: Arc<PartChecks>,
+    /// Cache key of the mesh, when the scene has an operation cache.
+    content: Option<u128>,
+}
+
+/// Results derived from a part's mesh the first time they are needed.
+#[derive(Debug, Default)]
+pub(crate) struct PartChecks {
     overlap: OnceLock<OverlapCheck>,
     self_ix: OnceLock<OverlapCheck>,
     sealed_cavities: OnceLock<usize>,
     features: OnceLock<MeshFeatures>,
     bad_edges: OnceLock<Option<String>>,
+    /// Certificates of the stored mesh, for a later part with the same content.
+    mesh_certs: OnceLock<(Option<u128>, Option<u128>)>,
 }
 
 impl CachedPart {
@@ -68,32 +95,28 @@ impl CachedPart {
         overlap: Option<OverlapCheck>,
         self_ix: Option<OverlapCheck>,
     ) -> Self {
-        let overlap_cell = OnceLock::new();
+        let checks = PartChecks::default();
         if let Some(ov) = overlap {
-            let _ = overlap_cell.set(ov);
+            let _ = checks.overlap.set(ov);
         }
-        let self_ix_cell = OnceLock::new();
         if let Some(si) = self_ix {
-            let _ = self_ix_cell.set(si);
+            let _ = checks.self_ix.set(si);
         }
         Self {
             mesh,
             inv,
             certs,
-            overlap: overlap_cell,
-            self_ix: self_ix_cell,
-            sealed_cavities: OnceLock::new(),
-            features: OnceLock::new(),
-            bad_edges: OnceLock::new(),
+            checks: Arc::new(checks),
+            content: None,
         }
     }
 
     fn features(&self) -> &MeshFeatures {
-        self.features.get_or_init(|| extract_features(&self.mesh))
+        self.checks.features.get_or_init(|| extract_features(&self.mesh))
     }
 
     fn overlap_check(&self) -> OverlapCheck {
-        *self.overlap.get_or_init(|| {
+        *self.checks.overlap.get_or_init(|| {
             if self.inv.components > 1 {
                 crate::boolean::check_overlapping_components(&self.mesh)
             } else {
@@ -104,12 +127,13 @@ impl CachedPart {
 
     fn sealed_cavities(&self) -> usize {
         *self
+            .checks
             .sealed_cavities
             .get_or_init(|| crate::boolean::count_sealed_cavities(&self.mesh))
     }
 
     fn self_ix_check(&self) -> OverlapCheck {
-        *self.self_ix.get_or_init(|| {
+        *self.checks.self_ix.get_or_init(|| {
             crate::boolean::check_self_intersections(
                 &self.mesh,
                 crate::boolean::SELF_INTERSECTION_BUDGET,
@@ -133,6 +157,7 @@ struct ContactMesh<'a> {
     source: &'a PolyMesh,
     transform: Option<Trs>,
     bounds: Aabb,
+    content: Option<u128>,
     transformed: std::cell::OnceCell<PolyMesh>,
 }
 
@@ -264,6 +289,7 @@ pub struct Scene {
     pub eval_warnings: Vec<String>,
     /// Persistent seam-wrinkle hints recorded by uncreased `subsurf()` for `lint()` (#764).
     pub subsurf_seam_warnings: Vec<String>,
+    op_cache: Option<Arc<Mutex<OpCache>>>,
 }
 
 impl Default for Scene {
@@ -306,6 +332,7 @@ impl Scene {
             query_notes: Vec::new(),
             eval_warnings: Vec::new(),
             subsurf_seam_warnings: Vec::new(),
+            op_cache: None,
         }
     }
 
@@ -2169,7 +2196,7 @@ impl Scene {
         if !Arc::ptr_eq(&cp.mesh, arc) {
             return None;
         }
-        Some((cp.overlap.get().copied(), cp.self_ix.get().copied()))
+        Some((cp.checks.overlap.get().copied(), cp.checks.self_ix.get().copied()))
     }
 
     /// The instance set that already exports a node called `name`: a one-member set is
@@ -2244,12 +2271,37 @@ impl Scene {
                 self.max_faces_per_part
             )));
         }
+        let key = self.op_cache.as_ref().and_then(|_| {
+            let mut key = OpKeyBuilder::default();
+            key.mesh(&mesh);
+            key.debug(&(self.strict_manifold, known_certs, known_checks));
+            key.finish(self.op_counter)
+        });
+        if let Some(known) = key.as_ref().and_then(|k| self.lock_op_cache()?.part(k)) {
+            if let Some(&certs) = known.checks.mesh_certs.get() {
+                mesh.copy_certificates(certs);
+            }
+            let inv = known.inv.clone();
+            self.insert_part(
+                name,
+                CachedPart {
+                    mesh: Arc::new(mesh),
+                    inv: known.inv,
+                    certs: known.certs,
+                    checks: known.checks,
+                    content: key.map(|k| k.hash()),
+                },
+            );
+            return Ok(inv);
+        }
+        let mut flipped = false;
         let mut certs_stamped = known_certs.is_none();
         // One fingerprint pass (or zero when `known_certs` is supplied) answers both certificates.
         let (mut si_ok, mut manifold_ok) = known_certs.unwrap_or_else(|| mesh.certificates());
         let mut inv = MeshInvariants::compute_known(&mesh, manifold_ok);
         if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
             mesh.flip_winding();
+            flipped = true;
             certs_stamped = false;
             (si_ok, manifold_ok) = if known_certs.is_some() {
                 (si_ok, manifold_ok)
@@ -2285,22 +2337,103 @@ impl Scene {
             };
             ((si_ok, manifold_ok), (ov, known_checks.1))
         };
+        let mut entry = CachedPart::new(
+            Arc::new(mesh),
+            inv.clone(),
+            final_certs,
+            cached_overlap,
+            cached_self_ix,
+        );
+        // A flipped part no longer has the content its key describes.
+        if let Some(key) = key.filter(|_| !flipped) {
+            entry.content = Some(key.hash());
+            let _ = entry.checks.mesh_certs.set(entry.mesh.raw_certificates());
+            if let Some(mut cache) = self.lock_op_cache() {
+                let verdict = PartVerdict {
+                    inv: inv.clone(),
+                    certs: entry.certs,
+                    checks: Arc::clone(&entry.checks),
+                };
+                cache.put_part(&key, verdict);
+            }
+        }
+        self.insert_part(name, entry);
+        Ok(inv)
+    }
+
+    fn insert_part(&mut self, name: String, entry: CachedPart) {
         if self.parts.contains_key(&name) {
             self.part_order.retain(|part| part != &name);
         }
         self.part_order.push(name.clone());
         self.meta.scalars.remove(&name);
         self.meta.consumed_operands.remove(&name);
-        let entry = Arc::new(CachedPart::new(
-            Arc::new(mesh),
-            inv.clone(),
-            final_certs,
-            cached_overlap,
-            cached_self_ix,
-        ));
-        self.parts.insert(name, entry);
+        self.parts.insert(name, Arc::new(entry));
         self.revision += 1;
-        Ok(inv)
+    }
+
+    /// Reuse the results of expensive operations and checks when a later script repeats them,
+    /// keeping at most about `max_bytes` of meshes. For sessions that evaluate many scripts.
+    #[doc(hidden)]
+    pub fn enable_op_cache(&mut self, max_bytes: usize) {
+        self.op_cache = Some(Arc::new(Mutex::new(OpCache::new(max_bytes))));
+    }
+
+    /// Empty scene that keeps this one's operation cache.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn fresh_with_same_cache(&self) -> Self {
+        Self {
+            op_cache: self.op_cache.clone(),
+            ..Self::new()
+        }
+    }
+
+    fn lock_op_cache(&self) -> Option<std::sync::MutexGuard<'_, OpCache>> {
+        self.op_cache.as_ref()?.lock().ok()
+    }
+
+    #[doc(hidden)]
+    pub fn has_op_cache(&self) -> bool {
+        self.op_cache.is_some()
+    }
+
+    /// Finish the key of an operation about to run in this scene.
+    #[doc(hidden)]
+    pub fn op_key(&self, key: OpKeyBuilder) -> Option<OpKey> {
+        key.finish(self.op_counter)
+    }
+
+    /// Replay a stored operation: its mesh, its notes and the operation ids it takes.
+    #[doc(hidden)]
+    pub fn cached_op(&mut self, key: &OpKey) -> Option<OpResult> {
+        let hit = self.lock_op_cache()?.get(key)?;
+        self.op_counter += hit.used;
+        self.query_notes.extend(hit.notes);
+        Some((hit.mesh, hit.certs, hit.checks))
+    }
+
+    /// State to compare with after an operation, to see what it did besides its result.
+    #[doc(hidden)]
+    pub fn op_mark(&self) -> OpMark {
+        OpMark {
+            op_counter: self.op_counter,
+            notes: self.query_notes.len(),
+            warnings: self.eval_warnings.len() + self.subsurf_seam_warnings.len(),
+        }
+    }
+
+    /// Store an operation that raised no warning since `mark`.
+    #[doc(hidden)]
+    pub fn store_op(&self, key: OpKey, mark: &OpMark, res: &OpResult) {
+        if self.eval_warnings.len() + self.subsurf_seam_warnings.len() != mark.warnings {
+            return;
+        }
+        let used = self.op_counter - mark.op_counter;
+        if let Some(mut cache) = self.lock_op_cache() {
+            let notes = self.query_notes.get(mark.notes..).unwrap_or_default();
+            cache.put(key, (&res.0, res.1, res.2), notes, used);
+        }
     }
 
     /// Record that `name` was consumed as a boolean or in-place refinement operand of another part.
@@ -2379,8 +2512,8 @@ impl Scene {
             Arc::new(updated),
             entry.inv.clone(),
             entry.certs,
-            entry.overlap.get().copied(),
-            entry.self_ix.get().copied(),
+            entry.checks.overlap.get().copied(),
+            entry.checks.self_ix.get().copied(),
         );
         self.parts.insert(target, Arc::new(next));
         self.revision += 1;
@@ -3132,7 +3265,7 @@ impl Scene {
                 part_has_issue = true;
                 // Repeated observations of an unchanged part should not sort all its edges again.
                 // Pinched or NaN vertices have no bad edges to diagnose (#829).
-                let diag = entry.bad_edges.get_or_init(|| {
+                let diag = entry.checks.bad_edges.get_or_init(|| {
                     if inv.boundary_edges > 0
                         || inv.non_manifold_edges > 0
                         || !inv.consistent_winding
@@ -3496,6 +3629,7 @@ impl Scene {
                     min: Vec3::from_array(part.inv.bbox_min),
                     max: Vec3::from_array(part.inv.bbox_max),
                 },
+                content: part.content,
                 transformed: Default::default(),
             });
         }
@@ -3510,6 +3644,7 @@ impl Scene {
                     source: &inst.mesh,
                     transform: (!inst.trs.is_identity()).then_some(inst.trs),
                     bounds: inst.trs.transform_aabb(local),
+                    content: None,
                     transformed: Default::default(),
                 });
             }
@@ -3588,12 +3723,23 @@ impl Scene {
         for (ia, ib) in candidate_pairs {
             let a = &entries[ia];
             let b = &entries[ib];
-            let (kind, dist) = classify_contact(
-                a.mesh(),
-                b.mesh(),
-                opts.grazing_ratio,
-                opts.contact_tolerance,
-            );
+            let key = a.content.zip(b.content).map(|(ka, kb)| {
+                let tolerance = opts.contact_tolerance.map(f64::to_bits);
+                (ka, kb, opts.grazing_ratio.to_bits(), tolerance)
+            });
+            let known = key.and_then(|k| self.lock_op_cache()?.contact(&k));
+            let (kind, dist) = known.unwrap_or_else(|| {
+                let found = classify_contact(
+                    a.mesh(),
+                    b.mesh(),
+                    opts.grazing_ratio,
+                    opts.contact_tolerance,
+                );
+                if let Some((k, mut cache)) = key.zip(self.lock_op_cache()) {
+                    cache.put_contact(k, found);
+                }
+                found
+            });
             if kind != ContactKind::Disjoint || opts.report_disjoint {
                 contacts.push(PartContact {
                     a: a.name.into(),
@@ -3677,8 +3823,8 @@ mod tests {
         s.strict_manifold = true;
         s.add_box("a", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
         let entry_ptr = Arc::clone(s.parts.get("a").unwrap());
-        assert_eq!(entry_ptr.overlap.get(), Some(&OverlapCheck::Clear));
-        assert_eq!(entry_ptr.self_ix.get(), Some(&OverlapCheck::Clear));
+        assert_eq!(entry_ptr.checks.overlap.get(), Some(&OverlapCheck::Clear));
+        assert_eq!(entry_ptr.checks.self_ix.get(), Some(&OverlapCheck::Clear));
 
         s.checkpoint("v1");
         s.add_box("a", 4.0, 4.0, 4.0, Vec3::ZERO).unwrap();
@@ -3726,7 +3872,7 @@ mod tests {
             obs.warnings
         );
         assert_eq!(
-            s2.parts.get("bad").unwrap().self_ix.get(),
+            s2.parts.get("bad").unwrap().checks.self_ix.get(),
             Some(&OverlapCheck::Overlap),
             "self_ix result should be cached after observe()"
         );

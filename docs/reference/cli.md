@@ -101,7 +101,7 @@ Convert 3D/2D assets and `.sculta` scripts across 20 formats:
 
 ## Threads
 
-Parts of a script that do not depend on each other are computed in parallel, and so are the triangles of large booleans, on one thread per core. Results, warnings and errors are the same as in order. `SCULTA_THREADS=N` sets the number of threads for every native binary; `SCULTA_THREADS=1` turns this off. `eval` handles a script in order when it uses in-memory assets, sets `chord_tol`, or for the part that follows an `include`.
+Parts of a script that do not depend on each other are computed in parallel, on one thread per core. So are the items of a list or comprehension, the corners of `uv(fn=...)` and `vcolor(fn=...)`, and the triangles of large booleans and exports. Results, warnings and errors are the same as in order. `SCULTA_THREADS=N` sets the number of threads for every native binary; `SCULTA_THREADS=1` turns this off. `eval` handles a script in order when it uses in-memory assets, sets `chord_tol`, or for the part that follows an `include`.
 
 ## Exit codes
 

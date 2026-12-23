@@ -5664,6 +5664,54 @@ fn refine_analytic_cylinders_for_tool(a: &PolyMesh, b: &PolyMesh) -> Option<Poly
     let b_bb = b.aabb();
     let mut refinements: Vec<(u32, Vec3, Vec3, f64, usize)> = Vec::new();
 
+    // Axial extent, longest circumferential chord and face count of every outer cylinder, in one
+    // pass over the faces: a part with many holes has as many surfaces as it has holes.
+    #[derive(Clone, Copy)]
+    struct Extent {
+        t_min: f64,
+        t_max: f64,
+        max_chord: f64,
+        faces: usize,
+    }
+    let mut extents = vec![
+        Extent {
+            t_min: f64::INFINITY,
+            t_max: f64::NEG_INFINITY,
+            max_chord: 0.0,
+            faces: 0,
+        };
+        a.surfaces.len()
+    ];
+    for f in &a.faces {
+        let Some(sr) = f.surface.filter(|sr| sr.same_sense) else {
+            continue;
+        };
+        let Some(&crate::analytic::AnalyticSurface::Cylinder {
+            origin,
+            axis,
+            radius,
+            ..
+        }) = a.surfaces.get(sr.id as usize)
+        else {
+            continue;
+        };
+        let u = axis.normalized();
+        let ext = &mut extents[sr.id as usize];
+        ext.faces += 1;
+        let n = f.verts.len();
+        for i in 0..n {
+            let p0 = a.verts[f.verts[i]];
+            let p1 = a.verts[f.verts[(i + 1) % n]];
+            let t0 = (p0 - origin).dot(u);
+            let t1 = (p1 - origin).dot(u);
+            ext.t_min = ext.t_min.min(t0);
+            ext.t_max = ext.t_max.max(t0);
+            if (t1 - t0).abs() <= 1e-4 * radius {
+                ext.max_chord = ext.max_chord.max((p1 - p0).len());
+            }
+        }
+    }
+
     for (sid, surf) in a.surfaces.iter().enumerate() {
         let crate::analytic::AnalyticSurface::Cylinder {
             origin,
@@ -5678,32 +5726,13 @@ fn refine_analytic_cylinders_for_tool(a: &PolyMesh, b: &PolyMesh) -> Option<Poly
             continue;
         }
         let u = axis.normalized();
-        let mut t_min = f64::INFINITY;
-        let mut t_max = f64::NEG_INFINITY;
-        let mut max_chord = 0.0_f64;
-        let mut cyl_face_count = 0usize;
-        for f in &a.faces {
-            if f.surface != Some(SurfaceRef::new(sid as u32, true)) {
-                continue;
-            }
-            cyl_face_count += 1;
-            let n = f.verts.len();
-            for i in 0..n {
-                let p0 = a.verts[f.verts[i]];
-                let p1 = a.verts[f.verts[(i + 1) % n]];
-                let t0 = (p0 - origin).dot(u);
-                let t1 = (p1 - origin).dot(u);
-                t_min = t_min.min(t0);
-                t_max = t_max.max(t0);
-                if (t1 - t0).abs() <= 1e-4 * radius {
-                    let chord = (p1 - p0).len();
-                    if chord > max_chord {
-                        max_chord = chord;
-                    }
-                }
-            }
-        }
-        if cyl_face_count < 6 || !(t_max - t_min).is_finite() || t_max <= t_min + 1e-9 {
+        let Extent {
+            t_min,
+            t_max,
+            max_chord,
+            faces,
+        } = extents[sid];
+        if faces < 6 || !(t_max - t_min).is_finite() || t_max <= t_min + 1e-9 {
             continue;
         }
         // Quick AABB reject against the true cylinder envelope.

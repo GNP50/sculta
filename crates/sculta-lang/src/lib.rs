@@ -6,14 +6,15 @@
 //!   (`new f box 4 2 .4` / `sub f cyl .5 1 @ ...`).
 
 mod bare_expr;
-#[cfg(not(target_arch = "wasm32"))]
 mod ast;
 pub mod compact;
+mod lexer;
 #[cfg(not(target_arch = "wasm32"))]
 mod parallel;
 mod pipe_expr;
 pub mod pipeline;
 mod repair;
+mod syntax;
 
 use sculta_core::{Observation, Scene, SceneError};
 use std::fmt;

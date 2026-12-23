@@ -5,30 +5,18 @@
 //! runs again in order with everything after it. Errors therefore read as they always did.
 
 use super::{
-    is_reserved_constant, NameOnlyMaterial, Parser, Tok, Val, MAX_JOIN_BYTES, MAX_MACRO_CALLS,
+    is_reserved_constant, Interpreter, NameOnlyMaterial, Val, MAX_JOIN_BYTES, MAX_MACRO_CALLS,
     MAX_TOTAL_COMP_STEPS,
 };
-use crate::parallel::{is_heavy, run_graph, Plan, Region, Step};
+use crate::ast::Stmt;
+use crate::lexer::Name;
+use crate::parallel::{run_graph, Plan, Region, Step};
 use sculta_core::boolean::with_tool_nudge_report;
 use sculta_core::scene::{BranchEffects, OpIds, PartEntry, Renumber};
-use sculta_core::{PolyMesh, Scene};
+use sculta_core::PolyMesh;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-
-/// Plan the script, unless it obviously has nothing to run side by side.
-pub(super) fn plan(toks: &Arc<[(Tok, usize)]>, scene: &Scene) -> Plan {
-    let heavy = toks
-        .iter()
-        .filter(|(t, _)| matches!(t, Tok::Ident(name) if is_heavy(name)))
-        .count();
-    // `not` is an operator unless something has that name.
-    let named_not = scene.get_scalar("not").is_some() || scene.get_part("not").is_ok();
-    if heavy < 2 || sculta_core::threads::limit() < 2 || !scene.can_branch() || named_not {
-        return Plan::default();
-    }
-    crate::ast::parse(toks).map_or_else(Plan::default, |stmts| Plan::new(&stmts))
-}
 
 /// Value of a statement's target afterwards, with the part of that name.
 struct Output {
@@ -57,7 +45,8 @@ struct Done {
 
 struct Run<'a, 'p> {
     region: &'a Region,
-    parser: &'a Parser<'p>,
+    stmts: &'a [Stmt],
+    main: &'a Interpreter<'p>,
     base_op: u32,
     outputs: Vec<Mutex<Option<Output>>>,
     done: Vec<OnceLock<Done>>,
@@ -89,7 +78,7 @@ fn any_id(val: &Val, test: &impl Fn(u32) -> bool) -> bool {
 
 /// A variable or part a statement reads.
 struct Input<'a> {
-    name: &'a str,
+    name: &'a Name,
     var: Option<Val>,
     part: Option<PartEntry>,
 }
@@ -107,7 +96,7 @@ fn renumber_val(val: Val, renumber: &mut Renumber) -> Val {
 impl Run<'_, '_> {
     /// What statement `i` reads, and whether that holds ids past the counter.
     fn inputs(&self, i: usize) -> Option<(Vec<Input<'_>>, bool)> {
-        let main = self.parser;
+        let main = self.main;
         let mut past_counter = false;
         let mut inputs = Vec::with_capacity(self.region.nodes[i].reads.len());
         for read in &self.region.nodes[i].reads {
@@ -123,8 +112,8 @@ impl Run<'_, '_> {
                     (Some(var), out.part.clone())
                 }
                 None => {
-                    let var = main.vars.get(&read.name).cloned();
-                    let part = main.scene.part_entry(&read.name);
+                    let var = main.env.var(&read.name).cloned();
+                    let part = main.scene.part_entry(&read.name.text);
                     let newer = |id| id > self.base_op;
                     past_counter |= var.as_ref().is_some_and(|v| any_id(v, &newer))
                         || part.as_ref().is_some_and(|p| any_mesh_id(p.mesh(), &newer));
@@ -160,10 +149,10 @@ impl Run<'_, '_> {
     /// `None` when the statement has to run in order instead.
     fn try_eval(&self, i: usize) -> Option<Step> {
         let node = &self.region.nodes[i];
-        let main = self.parser;
+        let main = self.main;
         let (mut inputs, past_counter) = self.inputs(i)?;
         let old_part = |inputs: &[Input<'_>]| {
-            let input = inputs.iter().find(|input| input.name == node.target)?;
+            let input = inputs.iter().find(|input| *input.name == node.target)?;
             input.part.clone()
         };
         let old = old_part(&inputs);
@@ -187,58 +176,34 @@ impl Run<'_, '_> {
         let read_part = old_part(&inputs);
 
         let mut scene = main.scene.branch(first_op);
-        let mut vars = HashMap::with_capacity(inputs.len());
+        let mut env = main.env.without_vars();
         for Input { name, var, part } in inputs {
-            if let Some(var) = var {
-                vars.insert(name.to_string(), var);
-            }
+            env.set(name, var);
             if let Some(part) = part {
-                scene.adopt_part(name, part);
+                scene.adopt_part(&name.text, part);
             }
         }
-        let mut parser = Parser {
-            toks: Arc::clone(&main.toks),
-            pos: node.start,
-            depth: 0,
-            stmts: 0,
-            comp_steps: 0,
-            join_bytes_left: MAX_JOIN_BYTES,
-            macro_depth: 0,
-            macro_calls: 0,
-            current_dir: main.current_dir.clone(),
-            include_stack: Vec::new(),
-            scene: &mut scene,
-            vars,
-            macros: main.macros.clone(),
-            last_stmt_bare_selector: None,
-            current_target: None,
-            pending_group: None,
-            bool_read_depth: 0,
-            consumed_reads: Vec::new(),
-            refined_reads: Vec::new(),
-            invariant_err: None,
-            name_only_mats: HashMap::new(),
-            plan: Plan::default(),
-        };
-        let ((), nudges) = with_tool_nudge_report(|| parser.parse_stmt()).ok()?;
+        let mut interpreter = Interpreter::new(&mut scene, env, main.current_dir.clone());
+        let stmt = &self.stmts[node.stmt];
+        let ((), nudges) = with_tool_nudge_report(|| interpreter.run_stmt(stmt)).ok()?;
         // The caller of the whole script reports these together.
-        if !nudges.is_empty() || parser.pos != node.end {
+        if !nudges.is_empty() {
             return None;
         }
-        let value = parser.vars.remove(&node.target)?;
-        let comp_steps = parser.comp_steps;
-        let macro_calls = parser.macro_calls;
-        let join_bytes = MAX_JOIN_BYTES - parser.join_bytes_left;
-        let name_only_mats = std::mem::take(&mut parser.name_only_mats);
-        let bare_selector = parser.last_stmt_bare_selector.take();
-        drop(parser);
+        let value = interpreter.env.set(&node.target, None)?;
+        let comp_steps = interpreter.comp_steps;
+        let macro_calls = interpreter.macro_calls;
+        let join_bytes = MAX_JOIN_BYTES - interpreter.join_bytes_left;
+        let name_only_mats = std::mem::take(&mut interpreter.name_only_mats);
+        let bare_selector = interpreter.last_stmt_bare_selector.take();
+        drop(interpreter);
 
-        let part = scene.part_entry(&node.target);
+        let part = scene.part_entry(&node.target.text);
         let new_part = match (&part, &read_part) {
             (Some(new), Some(old)) => !new.is_same(old),
             (part, _) => part.is_some(),
         };
-        let effects = scene.into_effects(&node.target, first_op);
+        let effects = scene.into_effects(&node.target.text, first_op);
         let used = effects.ops_used;
         let out_of_room = |id| id >= first_op + OpIds::STRIDE;
         if used >= OpIds::STRIDE
@@ -300,22 +265,29 @@ impl Run<'_, '_> {
     }
 }
 
-impl Parser<'_> {
-    /// Run the planned statements that start here. False when there are none, or when the first
-    /// one has to run in order.
-    pub(super) fn run_planned_region(&mut self) -> bool {
-        if !self.include_stack.is_empty() {
-            return false;
+impl Interpreter<'_> {
+    /// Find what can run side by side, when there are threads for it.
+    pub(super) fn plan(&mut self, stmts: &[Stmt]) {
+        if sculta_core::threads::limit() > 1 && self.scene.can_branch() {
+            self.plan = Plan::new(stmts);
         }
-        let Some(region) = self.plan.take_region(self.pos) else {
-            return false;
+    }
+
+    /// Run the planned statements that start at `stmts[first]` and return how many ran: 0 when
+    /// there are none, or when the first one has to run in order.
+    pub(super) fn run_planned_region(&mut self, stmts: &[Stmt], first: usize) -> usize {
+        if !self.include_stack.is_empty() {
+            return 0;
+        }
+        let Some(region) = self.plan.take_region(first) else {
+            return 0;
         };
         let count = region.nodes.len();
         let max_stmts = self.scene.max_statements;
         let fits = max_stmts == 0 || self.stmts + count <= max_stmts;
         let refused = |name: &str| is_reserved_constant(name) || self.scene.is_instance_name(name);
-        if !fits || !self.scene.can_branch() || region.nodes.iter().any(|n| refused(&n.target)) {
-            return false;
+        if !fits || !self.scene.can_branch() || region.nodes.iter().any(|n| refused(&n.target.text)) {
+            return 0;
         }
 
         let mut readers: Vec<Vec<usize>> = vec![Vec::new(); count];
@@ -331,7 +303,8 @@ impl Parser<'_> {
         let base_op = self.scene.op_counter();
         let run = Run {
             region: &region,
-            parser: self,
+            stmts,
+            main: self,
             base_op,
             outputs: (0..count).map(|_| Mutex::new(None)).collect(),
             done: (0..count).map(|_| OnceLock::new()).collect(),
@@ -352,7 +325,7 @@ impl Parser<'_> {
             .collect();
         let keep = self.mergeable(&done, &outputs, &replaced_by);
         self.merge_statements(&region, base_op, keep, done, outputs);
-        keep > 0
+        keep
     }
 
     /// How many statements from the start can be kept.
@@ -407,20 +380,19 @@ impl Parser<'_> {
             if done.new_part && part.is_none() {
                 self.scene.merge_replaced();
             }
-            self.scene.merge(&node.target, part, done.effects, &mut renumber);
+            self.scene.merge(&node.target.text, part, done.effects, &mut renumber);
             let value = match value {
                 Some(Value::Part) => self
                     .scene
-                    .get_part(&node.target)
+                    .get_part(&node.target.text)
                     .ok()
                     .map(|m| Val::Mesh(Arc::clone(m))),
                 Some(Value::Other(val)) => Some(renumber_val(val, &mut renumber)),
                 None => None,
             };
             if let Some(value) = value {
-                self.vars.insert(node.target.clone(), value);
+                self.env.set(&node.target, Some(value));
             }
-            self.pos = node.end;
         }
     }
 }

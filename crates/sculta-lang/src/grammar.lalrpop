@@ -1,17 +1,21 @@
-// Syntax of Sculta-Pipe over the evaluator's own tokens. `ast::Lexer` tells keywords from names
-// and marks the parenthesis that opens a lambda's parameters; everything else is LR(1).
-use crate::ast::{Call, Expr, Stmt, StmtKind, Token};
+// Syntax of one Sculta-Pipe statement. `lexer::classify` tells keywords from names and marks the
+// parenthesis that opens a lambda's parameters; everything else is LR(1).
+use crate::ast::*;
+use crate::lexer::{ArithOp, CmpOp, Name, Pos, Token};
+use crate::pipeline::Val;
+use crate::syntax;
+use std::sync::Arc;
 
 grammar;
 
 extern {
-    type Location = usize;
-    type Error = ();
+    type Location = Pos;
+    type Error = String;
 
     enum Token {
-        name => Token::Name(<String>),
-        num => Token::Num,
-        text => Token::Str,
+        name => Token::Name(<Name>),
+        num => Token::Num(<f64>),
+        text => Token::Str(<Arc<str>>),
         "def" => Token::Def,
         "assert" => Token::Assert,
         "if" => Token::If,
@@ -32,36 +36,24 @@ extern {
         "->" => Token::Arrow,
         "|" => Token::Pipe,
         "**" => Token::StarStar,
-        cmp => Token::Cmp,
-        sum => Token::Sum,
-        product => Token::Product,
-        nl => Token::Newline,
+        cmp => Token::Cmp(<CmpOp>),
+        sum => Token::Sum(<ArithOp>),
+        product => Token::Product(<ArithOp>),
     }
 }
 
-pub Program: Vec<Stmt> = {
-    () => Vec::new(),
-    <first:Stmt> <rest:(nl <Stmt>)*> => {
-        let mut all = vec![first];
-        all.extend(rest);
-        all
-    },
-};
-
-Stmt: Stmt = <start:@L> <kind:StmtKind> <end:@R> => Stmt { start, end, kind };
+pub Stmt: Stmt = <at:@L> <kind:StmtKind> => Stmt { line: at.line as usize, kind };
 
 StmtKind: StmtKind = {
     <target:name> "=" <value:Expr> => StmtKind::Assign { target, value },
-    "def" <name:name> "(" <params:List<Param>> ")" "=" <body:Expr> => {
-        StmtKind::Def { name, defaults: params.into_iter().flatten().collect(), body }
+    "def" <name:name> "(" <params:List<Param>> ")" "=" <at:@L> <body:Expr> => {
+        StmtKind::Def { name, function: Arc::new(Function { params, body, level: at.level }) }
     },
-    "assert" <check:Expr> <message:("," <Expr>)?> => {
-        StmtKind::Other([check].into_iter().chain(message).collect())
-    },
-    Expr => StmtKind::Other(vec![<>]),
+    "assert" <check:Expr> <message:("," <Expr>)?> => StmtKind::Assert { <> },
+    Expr => StmtKind::Expr(<>),
 };
 
-Param: Option<Expr> = name <("=" <Expr>)?>;
+Param: Param = <name:name> <default:("=" <Expr>)?> => Param { <> };
 
 List<T>: Vec<T> = {
     <mut all:(<T> ",")*> <last:T?> => {
@@ -73,32 +65,37 @@ List<T>: Vec<T> = {
 // A lambda's body stops at a top-level '|', so it repeats the levels above pipes without them.
 Expr: Expr = {
     Ternary<Piped>,
-    LambdaParams "->" <body:Ternary<Sum>> => Expr::Lambda(Box::new(body)),
+    <params:LambdaParams> "->" <at:@L> <body:Ternary<Sum>> => {
+        let params = params.into_iter().map(|name| Param { name, default: None }).collect();
+        Expr::Lambda(Arc::new(Function { params, body, level: at.level }))
+    },
 };
 
-LambdaParams: () = {
-    name => (),
-    "lambda(" List<name> ")" => (),
+LambdaParams: Vec<Name> = {
+    name => vec![<>],
+    "lambda(" <List<name>> ")",
 };
 
 Ternary<P>: Expr = {
-    <then:Or<P>> "if" <cond:Or<P>> "else" <other:Ternary<P>> => Expr::Choice(vec![then, cond, other]),
+    <then:Or<P>> "if" <cond:Or<P>> "else" <other:Ternary<P>> => Expr::Choice(Box::new([then, cond, other])),
     Or<P>,
 };
 
 Or<P>: Expr = {
-    <first:And<P>> <rest:("or" <And<P>>)+> => Expr::Choice([first].into_iter().chain(rest).collect()),
+    <first:And<P>> <rest:("or" <And<P>>)+> => Expr::Or(syntax::prepend(first, rest)),
     And<P>,
 };
 
 And<P>: Expr = {
-    <first:Not<P>> <rest:("and" <Not<P>>)+> => Expr::Choice([first].into_iter().chain(rest).collect()),
+    <first:Not<P>> <rest:("and" <Not<P>>)+> => Expr::And(syntax::prepend(first, rest)),
     Not<P>,
 };
 
 Not<P>: Expr = {
-    "not" <Not<P>>,
-    <a:P> cmp <b:P> => Expr::Group(vec![a, b]),
+    "not" <Not<P>> => Expr::Not(Box::new(<>)),
+    <a:P> <at:@L> <op:cmp> <b:P> => {
+        Expr::Compare(Box::new(Compare { op, line: at.line, sides: [a, b] }))
+    },
     P,
 };
 
@@ -107,51 +104,70 @@ Piped: Expr = {
     Sum,
 };
 
+Operand<O, T>: (ArithOp, u32, Expr) = <at:@L> <op:O> <value:T> => (op, at.line, value);
+
 Sum: Expr = {
-    <first:Product> <rest:(sum <Product>)+> => Expr::Group([first].into_iter().chain(rest).collect()),
+    <first:Product> <rest:Operand<sum, Product>+> => syntax::arith(first, rest),
     Product,
 };
 
 Product: Expr = {
-    <first:Unary> <rest:(product <Unary>)+> => Expr::Group([first].into_iter().chain(rest).collect()),
+    <first:Unary> <rest:Operand<product, Unary>+> => syntax::arith(first, rest),
     Unary,
 };
 
 Unary: Expr = {
-    sum <Unary>,
-    <a:Postfix> "**" <b:Unary> => Expr::Group(vec![a, b]),
+    <at:@L> <op:sum> <value:Unary> => syntax::sign(op, at.line, value),
+    <a:Postfix> <at:@L> "**" <b:Unary> => syntax::power(a, at.line, b),
     Postfix,
 };
 
 Postfix: Expr = {
-    <base:Postfix> "[" <index:Expr?> <rest:(":" <Expr?>)*> "]" => {
-        let mut parts = vec![base];
-        parts.extend(index);
-        parts.extend(rest.into_iter().flatten());
-        Expr::Group(parts)
-    },
+    <base:Atom> <steps:IndexStep+> => Expr::Index(Box::new(Index { base, steps })),
     Atom,
 };
 
-Atom: Expr = {
-    num => Expr::Literal,
-    text => Expr::Literal,
-    name => Expr::Name(<>),
-    Call => Expr::Call(<>),
-    "(" <List<Expr>> ")" => Expr::Group(<>),
-    "[" <List<Expr>> "]" => Expr::Group(<>),
-    "[" <body:Expr> <iters:Clause+> "]" => {
-        Expr::Comprehension([body].into_iter().chain(iters).collect())
+IndexStep: IndexStep = {
+    <line:@L> "[" <at:Expr?> "]" => IndexStep { line: line.line, at, slice: None },
+    <line:@L> "[" <at:Expr?> ":" <stop:Expr?> <step:(":" <Expr?>)?> "]" => {
+        IndexStep { line: line.line, at, slice: Some((stop, step.flatten())) }
     },
 };
 
-Clause: Expr = "for" Targets "in" <Expr>;
-
-Targets: () = {
-    name ("," name)* => (),
-    "(" List<name> ")" => (),
+Atom: Expr = {
+    num => Expr::Literal(Val::Num(<>)),
+    text => Expr::Literal(Val::Str(<>.to_string())),
+    <at:@L> <name:name> => syntax::name(name, at.line),
+    Call => Expr::Call(<>),
+    "(" ")" => Expr::Tuple(Vec::new()),
+    "(" <Expr> ")" => Expr::Paren(Box::new(<>)),
+    "(" <mut items:(<Expr> ",")+> <last:Expr?> ")" => {
+        items.extend(last);
+        Expr::Tuple(items)
+    },
+    "[" <List<Expr>> "]" => Expr::List(<>),
+    <at:@L> "[" <item:Expr> <clauses:Clause+> "]" => {
+        Expr::Comprehension(Box::new(Comprehension { line: at.line, item, clauses }))
+    },
 };
 
-Call: Call = <name:name> "(" <args:List<Arg>> ")" => Call { name, args };
+Clause: Clause = "for" <targets:Targets> "in" <items:Expr> => Clause { <> };
 
-Arg: Expr = (name "=")? <Expr>;
+Targets: Targets = {
+    <at:@L> <first:name> <rest:("," <name>)*> =>? {
+        let unpack = !rest.is_empty();
+        syntax::targets(syntax::prepend(first, rest), unpack, at)
+    },
+    <at:@L> "(" <name:name> ")" =>? syntax::targets(vec![name], false, at),
+    <at:@L> "(" <mut names:(<name> ",")+> <last:name?> ")" =>? {
+        names.extend(last);
+        syntax::targets(names, true, at)
+    },
+};
+
+Call: Call = <at:@L> <name:name> "(" <args:List<Arg>> ")" =>? syntax::call(name, args, at);
+
+Arg: Arg = {
+    <at:@L> <key:name> "=" <value:Expr> => Arg { key: Some(key), line: at.line, value },
+    <at:@L> <value:Expr> => Arg { key: None, line: at.line, value },
+};

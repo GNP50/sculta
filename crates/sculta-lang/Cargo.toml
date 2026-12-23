@@ -9,9 +9,6 @@ repository.workspace = true
 [dependencies]
 sculta-core = { path = "../sculta-core" }
 serde_json = "1.0"
-
-# The syntax tree only feeds the parallel scheduler, which WebAssembly does not have.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lalrpop-util = { version = "0.22", default-features = false }
 
 [build-dependencies]

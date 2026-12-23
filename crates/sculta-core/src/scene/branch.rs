@@ -244,7 +244,7 @@ impl Scene {
             }),
             op_counter: first_op,
             unit: self.unit,
-            export_settings: self.export_settings.clone(),
+            export_settings: self.export_settings,
             strict_manifold: self.strict_manifold,
             boolean_approximate: self.boolean_approximate,
             allow_fs_import: self.allow_fs_import,

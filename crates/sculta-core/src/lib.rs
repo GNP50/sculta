@@ -52,6 +52,8 @@ mod sorting;
 pub mod sketch2d;
 pub mod spatial;
 pub mod step_brep;
+#[doc(hidden)]
+pub mod threads;
 pub mod ttf;
 pub mod units;
 pub mod uv;

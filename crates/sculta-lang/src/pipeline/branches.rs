@@ -8,7 +8,7 @@ use super::{
     is_reserved_constant, NameOnlyMaterial, Parser, Tok, Val, MAX_JOIN_BYTES, MAX_MACRO_CALLS,
     MAX_TOTAL_COMP_STEPS,
 };
-use crate::parallel::{is_heavy, run_graph, threads, Plan, Region, Step};
+use crate::parallel::{is_heavy, run_graph, Plan, Region, Step};
 use sculta_core::boolean::with_tool_nudge_report;
 use sculta_core::scene::{BranchEffects, OpIds, PartEntry, Renumber};
 use sculta_core::{PolyMesh, Scene};
@@ -24,7 +24,7 @@ pub(super) fn plan(toks: &Arc<[(Tok, usize)]>, scene: &Scene) -> Plan {
         .count();
     // `not` is an operator unless something has that name.
     let named_not = scene.get_scalar("not").is_some() || scene.get_part("not").is_ok();
-    if heavy < 2 || threads() < 2 || !scene.can_branch() || named_not {
+    if heavy < 2 || sculta_core::threads::limit() < 2 || !scene.can_branch() || named_not {
         return Plan::default();
     }
     crate::ast::parse(toks).map_or_else(Plan::default, |stmts| Plan::new(&stmts))
@@ -339,7 +339,7 @@ impl Parser<'_> {
             replaced_by,
             ops_assumed: (0..count).map(|_| AtomicBool::new(false)).collect(),
         };
-        let finished = run_graph(&region.nodes, &readers, threads(), |i| run.eval(i));
+        let finished = run_graph(&region.nodes, &readers, |i| run.eval(i));
         let Run { outputs, done, replaced_by, .. } = run;
         let outputs: Vec<Option<Output>> = outputs
             .into_iter()

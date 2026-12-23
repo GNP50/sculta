@@ -1522,8 +1522,42 @@ fn split_tri_arrangement(
     true
 }
 
-#[expect(clippy::too_many_arguments, reason = "one side of the split stage, run on two threads")]
+#[expect(clippy::too_many_arguments, reason = "one side of the split stage")]
 fn process_csg_side(
+    src_tris: &[Tri],
+    src_meta: &[TriMeta],
+    other_tris: &[Tri],
+    other_bvh: &TriBvh,
+    op: BoolOp,
+    is_a: bool,
+    split_len: f64,
+    fz: &Frozen,
+    arrangement: bool,
+) -> Vec<OutTri> {
+    // A few large triangles of A crossed by a detailed tool take as long as many small ones.
+    let crossing = if is_a { other_tris.len() } else { 0 };
+    let micros = src_tris.len().max(2 * crossing);
+    let mut parts = crate::threads::map_ranges(src_tris.len(), micros, |range| {
+        process_csg_tris(
+            &src_tris[range.clone()],
+            &src_meta[range],
+            other_tris,
+            other_bvh,
+            op,
+            is_a,
+            split_len,
+            fz,
+            arrangement,
+        )
+    });
+    if parts.len() == 1 {
+        return parts.remove(0);
+    }
+    parts.into_iter().flatten().collect()
+}
+
+#[expect(clippy::too_many_arguments, reason = "a run of triangles of one side of the split stage")]
+fn process_csg_tris(
     src_tris: &[Tri],
     src_meta: &[TriMeta],
     other_tris: &[Tri],
@@ -1860,65 +1894,19 @@ impl<'a> PreparedCsgA<'a> {
         let meta_a = &self.meta_a;
         let bvh_a = &self.bvh_a;
 
-        // Only spawn an OS thread for very large meshes (>=8,000 tris) on native targets (never wasm32).
-        #[cfg(not(target_arch = "wasm32"))]
-        let out_tris = if src_a.len() + tris_b.len() >= 8_000 {
-            std::thread::scope(|s| {
-                let h_b = s.spawn(|| {
-                    process_csg_side(
-                        &tris_b,
-                        &meta_b,
-                        tris_a,
-                        bvh_a,
-                        op,
-                        false,
-                        f64::INFINITY,
-                        &NO_FROZEN,
-                        arr,
-                    )
-                });
-                let mut out_a =
-                    process_csg_side(src_a, meta_a, &tris_b, &bvh_b, op, true, split_len, fz, arr);
-                // A panic on the worker side must not turn into a silently missing half of the result.
-                let out_b = h_b.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-                out_a.extend(out_b);
-                out_a
-            })
-        } else {
-            let mut out_a =
-                process_csg_side(src_a, meta_a, &tris_b, &bvh_b, op, true, split_len, fz, arr);
-            let out_b = process_csg_side(
-                &tris_b,
-                &meta_b,
-                tris_a,
-                bvh_a,
-                op,
-                false,
-                f64::INFINITY,
-                &NO_FROZEN,
-                arr,
-            );
-            out_a.extend(out_b);
-            out_a
-        };
-        #[cfg(target_arch = "wasm32")]
-        let out_tris = {
-            let mut out_a =
-                process_csg_side(src_a, meta_a, &tris_b, &bvh_b, op, true, split_len, fz, arr);
-            let out_b = process_csg_side(
-                &tris_b,
-                &meta_b,
-                tris_a,
-                bvh_a,
-                op,
-                false,
-                f64::INFINITY,
-                &NO_FROZEN,
-                arr,
-            );
-            out_a.extend(out_b);
-            out_a
-        };
+        let mut out_tris =
+            process_csg_side(src_a, meta_a, &tris_b, &bvh_b, op, true, split_len, fz, arr);
+        out_tris.extend(process_csg_side(
+            &tris_b,
+            &meta_b,
+            tris_a,
+            bvh_a,
+            op,
+            false,
+            f64::INFINITY,
+            &NO_FROZEN,
+            arr,
+        ));
 
         let (mut m, bad) = assemble_clean_mesh(out_tris, &self.tag_table, &self.color_srcs, op_id, &self.frozen);
         self.set_output_metadata(&mut m, Some(b));
@@ -8917,20 +8905,27 @@ pub(crate) fn certify_from_operand(prev: &PolyMesh, prev_certified: bool, res: &
         return SiVerdict::Clear;
     }
     let bvh = TriBvh::build(&tris);
-    let mut hits: Vec<u32> = Vec::with_capacity(32);
-    let mut work: u64 = 0;
-    for i in 0..tris.len() {
-        bvh.query_aabb(&tris[i].aabb, SI_AABB_EPS, &mut hits);
-        work = work.saturating_add(hits.len() as u64 + 1);
-        if work > SELF_INTERSECTION_BUDGET {
-            return SiVerdict::Unknown;
-        }
-        for &j in &hits {
-            let j = j as usize;
-            if j > i && si_pair_overlaps(tri_v[i], &tris[i], tri_v[j], &tris[j]) {
-                return SiVerdict::Overlap;
+    let mut work = PairWork::default();
+    let found = work.check(crate::threads::map_ranges(tris.len(), tris.len(), |range| {
+        let mut hits: Vec<u32> = Vec::with_capacity(32);
+        let mut work = PairWork::default();
+        for i in range {
+            bvh.query_aabb(&tris[i].aabb, SI_AABB_EPS, &mut hits);
+            if work.add(hits.len()) {
+                break;
+            }
+            for &j in &hits {
+                let j = j as usize;
+                if j > i && si_pair_overlaps(tri_v[i], &tris[i], tri_v[j], &tris[j]) {
+                    work.overlap = true;
+                    return work;
+                }
             }
         }
+        work
+    }));
+    if let Some(verdict) = found {
+        return verdict;
     }
 
     // World-space prefilter box of `bvh.root_aabb` padded by `SI_AABB_EPS` (+ tiny ULP margin).
@@ -8940,91 +8935,126 @@ pub(crate) fn certify_from_operand(prev: &PolyMesh, prev_certified: bool, res: &
         max: bvh.root_aabb.max * extent + shift + w_pad,
     };
 
-    for fi in 0..res.faces.len() {
-        if fi >= prefix && is_new_tail[fi - prefix] {
-            continue;
-        }
-        let fv = &res.faces[fi].verts;
-        if fv.len() == 3 {
-            let (a, b, c) = (fv[0], fv[1], fv[2]);
-            let (pa, pb, pc) = (res.verts[a], res.verts[b], res.verts[c]);
-            let fmin_x = pa.x.min(pb.x).min(pc.x);
-            let fmax_x = pa.x.max(pb.x).max(pc.x);
-            if fmax_x < w_root.min.x || fmin_x > w_root.max.x {
+    let found = work.check(crate::threads::map_ranges(res.faces.len(), res.faces.len() / 8, |range| {
+        let mut hits: Vec<u32> = Vec::with_capacity(32);
+        let mut work = PairWork::default();
+        for fi in range {
+            if fi >= prefix && is_new_tail[fi - prefix] {
                 continue;
             }
-            let fmin_y = pa.y.min(pb.y).min(pc.y);
-            let fmax_y = pa.y.max(pb.y).max(pc.y);
-            if fmax_y < w_root.min.y || fmin_y > w_root.max.y {
+            let fv = &res.faces[fi].verts;
+            if fv.len() == 3 {
+                let (a, b, c) = (fv[0], fv[1], fv[2]);
+                let (pa, pb, pc) = (res.verts[a], res.verts[b], res.verts[c]);
+                let fmin_x = pa.x.min(pb.x).min(pc.x);
+                let fmax_x = pa.x.max(pb.x).max(pc.x);
+                if fmax_x < w_root.min.x || fmin_x > w_root.max.x {
+                    continue;
+                }
+                let fmin_y = pa.y.min(pb.y).min(pc.y);
+                let fmax_y = pa.y.max(pb.y).max(pc.y);
+                if fmax_y < w_root.min.y || fmin_y > w_root.max.y {
+                    continue;
+                }
+                let fmin_z = pa.z.min(pb.z).min(pc.z);
+                let fmax_z = pa.z.max(pb.z).max(pc.z);
+                if fmax_z < w_root.min.z || fmin_z > w_root.max.z || a == b || b == c || c == a {
+                    continue;
+                }
+                let (xa, xb, xc) = (xf(pa), xf(pb), xf(pc));
+                let fb = Aabb {
+                    min: xa.min(xb).min(xc),
+                    max: xa.max(xb).max(xc),
+                };
+                bvh.query_aabb(&fb, SI_AABB_EPS, &mut hits);
+                if hits.is_empty() {
+                    continue;
+                }
+                if work.add(hits.len()) {
+                    return work;
+                }
+                let Some(t) = Tri::from_verts_rel(xa, xb, xc) else {
+                    continue;
+                };
+                for &j in &hits {
+                    let j = j as usize;
+                    if si_pair_overlaps([a, b, c], &t, tri_v[j], &tris[j]) {
+                        work.overlap = true;
+                        return work;
+                    }
+                }
                 continue;
             }
-            let fmin_z = pa.z.min(pb.z).min(pc.z);
-            let fmax_z = pa.z.max(pb.z).max(pc.z);
-            if fmax_z < w_root.min.z || fmin_z > w_root.max.z || a == b || b == c || c == a {
+            let mut fb_w = Aabb::empty();
+            for &vi in fv {
+                fb_w.include(res.verts[vi]);
+            }
+            if !fb_w.overlaps(&w_root, 0.0) {
                 continue;
             }
-            let (xa, xb, xc) = (xf(pa), xf(pb), xf(pc));
             let fb = Aabb {
-                min: xa.min(xb).min(xc),
-                max: xa.max(xb).max(xc),
+                min: xf(fb_w.min),
+                max: xf(fb_w.max),
             };
             bvh.query_aabb(&fb, SI_AABB_EPS, &mut hits);
             if hits.is_empty() {
                 continue;
             }
-            work = work.saturating_add(hits.len() as u64 + 1);
-            if work > SELF_INTERSECTION_BUDGET {
-                return SiVerdict::Unknown;
-            }
-            let Some(t) = Tri::from_verts_rel(xa, xb, xc) else {
-                continue;
-            };
-            for &j in &hits {
-                let j = j as usize;
-                if si_pair_overlaps([a, b, c], &t, tri_v[j], &tris[j]) {
-                    return SiVerdict::Overlap;
+            for [a, b, c] in res.triangulate_face(fi) {
+                if a == b || b == c || c == a {
+                    continue;
                 }
-            }
-            continue;
-        }
-        let mut fb_w = Aabb::empty();
-        for &vi in fv {
-            fb_w.include(res.verts[vi]);
-        }
-        if !fb_w.overlaps(&w_root, 0.0) {
-            continue;
-        }
-        let fb = Aabb {
-            min: xf(fb_w.min),
-            max: xf(fb_w.max),
-        };
-        bvh.query_aabb(&fb, SI_AABB_EPS, &mut hits);
-        if hits.is_empty() {
-            continue;
-        }
-        for [a, b, c] in res.triangulate_face(fi) {
-            if a == b || b == c || c == a {
-                continue;
-            }
-            let Some(t) =
-                Tri::from_verts_rel(xf(res.verts[a]), xf(res.verts[b]), xf(res.verts[c]))
-            else {
-                continue;
-            };
-            bvh.query_aabb(&t.aabb, SI_AABB_EPS, &mut hits);
-            work = work.saturating_add(hits.len() as u64 + 1);
-            if work > SELF_INTERSECTION_BUDGET {
-                return SiVerdict::Unknown;
-            }
-            for &j in &hits {
-                let j = j as usize;
-                if si_pair_overlaps([a, b, c], &t, tri_v[j], &tris[j]) {
-                    return SiVerdict::Overlap;
+                let Some(t) =
+                    Tri::from_verts_rel(xf(res.verts[a]), xf(res.verts[b]), xf(res.verts[c]))
+                else {
+                    continue;
+                };
+                bvh.query_aabb(&t.aabb, SI_AABB_EPS, &mut hits);
+                if work.add(hits.len()) {
+                    return work;
+                }
+                for &j in &hits {
+                    let j = j as usize;
+                    if si_pair_overlaps([a, b, c], &t, tri_v[j], &tris[j]) {
+                        work.overlap = true;
+                        return work;
+                    }
                 }
             }
         }
+        work
+    }));
+    found.unwrap_or(SiVerdict::Clear)
+}
+
+/// Pairs that a run of faces needed tested, up to the first overlap.
+#[derive(Default)]
+struct PairWork {
+    pairs: u64,
+    overlap: bool,
+}
+
+impl PairWork {
+    /// Count a query that found `hits` pairs. True when they are more than the budget allows.
+    fn add(&mut self, hits: usize) -> bool {
+        self.pairs = self.pairs.saturating_add(hits as u64 + 1);
+        self.pairs > SELF_INTERSECTION_BUDGET
     }
-    SiVerdict::Clear
+
+    /// Continue with consecutive runs, and return the verdict if one of them settles it, as if
+    /// they were tested in order.
+    fn check(&mut self, runs: Vec<Self>) -> Option<SiVerdict> {
+        for run in runs {
+            self.pairs = self.pairs.saturating_add(run.pairs);
+            if self.pairs > SELF_INTERSECTION_BUDGET {
+                return Some(SiVerdict::Unknown);
+            }
+            if run.overlap {
+                return Some(SiVerdict::Overlap);
+            }
+        }
+        None
+    }
 }
 
 fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64) -> (OverlapCheck, Option<Vec3>) {

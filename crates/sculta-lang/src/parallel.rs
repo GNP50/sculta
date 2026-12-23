@@ -5,6 +5,7 @@
 //! known to touch nothing but their arguments qualify; any other statement is a barrier.
 
 use crate::ast::{Expr, Stmt, StmtKind};
+use sculta_core::threads::Helpers;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -320,15 +321,6 @@ impl Plan {
     }
 }
 
-/// Threads for one script: `SCULTA_THREADS`, or one per core. `1` runs everything in order.
-pub(crate) fn threads() -> usize {
-    std::env::var("SCULTA_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
-}
-
 /// The parser recurses, so workers get the stack a main thread usually has.
 const STACK_BYTES: usize = 8 << 20;
 
@@ -373,9 +365,7 @@ impl<F: Fn(usize) -> Step + Sync> Pool<'_, F> {
                 if queue.running == 0 {
                     return;
                 }
-                queue = self
-                    .changed
-                    .wait(queue)
+                queue = Helpers::lend(|| self.changed.wait(queue))
                     .unwrap_or_else(PoisonError::into_inner);
                 continue;
             };
@@ -409,12 +399,11 @@ impl<F: Fn(usize) -> Step + Sync> Pool<'_, F> {
     }
 }
 
-/// Run every node after its dependencies on up to `threads` threads, this one included.
+/// Run every node after its dependencies, on this thread and the helpers that are free.
 /// Returns how many nodes from the start finished: all of them, unless one failed.
 pub(crate) fn run_graph(
     nodes: &[Node],
     readers: &[Vec<usize>],
-    threads: usize,
     run: impl Fn(usize) -> Step + Sync,
 ) -> usize {
     let waiting: Vec<usize> = nodes.iter().map(|n| n.deps.len()).collect();
@@ -432,9 +421,9 @@ pub(crate) fn run_graph(
         readers,
         run,
     };
-    let helpers = threads.min(nodes.iter().filter(|n| n.heavy).count()).saturating_sub(1);
+    let helpers = Helpers::borrow(nodes.iter().filter(|n| n.heavy).count().saturating_sub(1));
     std::thread::scope(|scope| {
-        for _ in 0..helpers {
+        for _ in 0..helpers.count() {
             // With fewer threads than asked for, the others do the work.
             let _ = std::thread::Builder::new()
                 .stack_size(STACK_BYTES)

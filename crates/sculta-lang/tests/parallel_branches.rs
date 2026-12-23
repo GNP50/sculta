@@ -4,8 +4,9 @@ use sculta_core::Scene;
 use sculta_lang::{eval_script, Dialect};
 use std::fmt::Write as _;
 
-/// Everything a script leaves behind, operation ids included.
-fn outcome(scene: &mut Scene, src: &str) -> String {
+/// Everything a script leaves behind, operation ids included. `proofs` adds the checks that each
+/// mesh is known to have passed.
+fn outcome(scene: &mut Scene, src: &str, proofs: bool) -> String {
     let mut out = String::new();
     match eval_script(scene, Dialect::Pipe, src) {
         Ok(mut obs) => {
@@ -19,12 +20,14 @@ fn outcome(scene: &mut Scene, src: &str) -> String {
         }
     }
     for name in scene.part_names() {
-        let mesh = scene.get_part(&name).expect("listed part");
-        let _ = writeln!(
-            out,
-            "{name} consumed={} {mesh:?}",
-            scene.is_consumed_operand(&name)
-        );
+        let mut mesh = format!("{:?}", scene.get_part(&name).expect("listed part"));
+        if !proofs {
+            // The cache can know that a mesh passed a check which would otherwise come later.
+            let end = mesh.rfind(", si_cert").expect("the last fields");
+            mesh.truncate(end);
+        }
+        let consumed = scene.is_consumed_operand(&name);
+        let _ = writeln!(out, "{name} consumed={consumed} {mesh}");
     }
     let _ = writeln!(
         out,
@@ -42,12 +45,19 @@ fn outcome(scene: &mut Scene, src: &str) -> String {
 fn assert_same(scripts: &[&str], strict: bool) {
     let mut parallel = Scene::new();
     parallel.strict_manifold = strict;
-    let mut sequential = parallel.clone();
+    compare(&mut parallel, scripts);
+}
+
+/// Compare `parallel` with a scene like it that does not use threads.
+fn compare(parallel: &mut Scene, scripts: &[&str]) {
+    let mut sequential = Scene::new();
+    sequential.strict_manifold = parallel.strict_manifold;
     // Scenes with in-memory assets do not branch.
     sequential.insert_asset("unused.txt", vec![0]);
+    let proofs = !parallel.has_op_cache();
     for src in scripts {
-        let got = outcome(&mut parallel, src);
-        let want = outcome(&mut sequential, src);
+        let got = outcome(parallel, src, proofs);
+        let want = outcome(&mut sequential, src, proofs);
         if got != want {
             let at = got.bytes().zip(want.bytes()).take_while(|(a, b)| a == b).count();
             let near = |s: &str| {
@@ -143,13 +153,16 @@ fn errors_and_warnings_are_the_sequential_ones() {
 
 #[test]
 fn statement_limit_is_unchanged() {
-    let src = "a = box(4,4,4) | cut(cyl(1,9))\n".repeat(3) + &"b = box(4,4,4) | cut(cyl(1,9))\n".repeat(3);
+    let src = "a = box(4,4,4) | cut(cyl(1,9))\nb = box(4,4,4) | cut(cyl(1,9))\n".repeat(3);
     for limit in 4..8 {
         let mut parallel = Scene::new();
         parallel.max_statements = limit;
         let mut sequential = parallel.clone();
         sequential.insert_asset("unused.txt", vec![0]);
-        assert_eq!(outcome(&mut parallel, &src), outcome(&mut sequential, &src));
+        assert_eq!(
+            outcome(&mut parallel, &src, true),
+            outcome(&mut sequential, &src, true)
+        );
     }
 }
 
@@ -246,6 +259,14 @@ fn random_scripts_match_a_sequential_run() {
     for i in 0..runs {
         let first = random_script(&mut rng, true);
         let second = random_script(&mut rng, false);
-        assert_same(&[&first, &second], i % 2 == 0);
+        let mut parallel = Scene::new();
+        parallel.strict_manifold = i % 2 == 0;
+        if i % 3 == 0 {
+            // Repeating the second script finds its operations in the cache.
+            parallel.enable_op_cache(64 << 20);
+            compare(&mut parallel, &[&first, &second, &second]);
+        } else {
+            compare(&mut parallel, &[&first, &second]);
+        }
     }
 }

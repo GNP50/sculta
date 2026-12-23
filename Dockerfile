@@ -1,6 +1,6 @@
 # Multi-stage minimal headless Sculta HTTP microservice (< 5 MB final scratch image)
 FROM rust:1.83-alpine AS builder
-RUN apk add --no-cache musl-dev
+RUN apk add --no-cache musl-dev make
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates

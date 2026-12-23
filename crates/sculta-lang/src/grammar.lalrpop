@@ -1,15 +1,16 @@
 // Syntax of one Sculta-Pipe statement. `lexer::classify` tells keywords from names and marks the
 // parenthesis that opens a lambda's parameters; everything else is LR(1).
 use crate::ast::*;
-use crate::lexer::{ArithOp, CmpOp, Name, Pos, Token};
+use crate::lexer::{ArithOp, CmpOp, Lexeme, Name, Token};
 use crate::pipeline::Val;
 use crate::syntax;
 use std::sync::Arc;
 
-grammar;
+// `toks` are the tokens of the statement, and a location is a position in them.
+grammar<'t>(toks: &'t [Lexeme]);
 
 extern {
-    type Location = Pos;
+    type Location = u32;
     type Error = String;
 
     enum Token {
@@ -42,14 +43,14 @@ extern {
     }
 }
 
-pub Stmt: Stmt = <at:@L> <kind:StmtKind> => Stmt { line: at.line as usize, kind };
+pub Stmt: Stmt = <at:@L> <kind:StmtKind> => Stmt { line: syntax::pos(toks, at).line as usize, kind };
 
 StmtKind: StmtKind = {
     <target:name> "=" <value:Expr> => StmtKind::Assign { target, value },
     "def" <name:name> "(" <params:List<Param>> ")" "=" <at:@L> <body:Expr> => {
-        StmtKind::Def { name, function: Arc::new(Function { params, body, level: at.level }) }
+        StmtKind::Def { name, function: Arc::new(Function { params, body, level: syntax::pos(toks, at).level }) }
     },
-    "assert" <check:Expr> <message:("," <Expr>)?> => StmtKind::Assert { <> },
+    "assert" <check:Expr> <message:("," <Expr>)?> => StmtKind::Assert(Box::new(Assert { <> })),
     Expr => StmtKind::Expr(<>),
 };
 
@@ -67,7 +68,7 @@ Expr: Expr = {
     Ternary<Piped>,
     <params:LambdaParams> "->" <at:@L> <body:Ternary<Sum>> => {
         let params = params.into_iter().map(|name| Param { name, default: None }).collect();
-        Expr::Lambda(Arc::new(Function { params, body, level: at.level }))
+        Expr::Lambda(Arc::new(Function { params, body, level: syntax::pos(toks, at).level }))
     },
 };
 
@@ -94,17 +95,17 @@ And<P>: Expr = {
 Not<P>: Expr = {
     "not" <Not<P>> => Expr::Not(Box::new(<>)),
     <a:P> <at:@L> <op:cmp> <b:P> => {
-        Expr::Compare(Box::new(Compare { op, line: at.line, sides: [a, b] }))
+        Expr::Compare(Box::new(Compare { op, line: syntax::pos(toks, at).line, sides: [a, b] }))
     },
     P,
 };
 
 Piped: Expr = {
-    <head:Sum> <ops:("|" <Call>)+> => Expr::Piped { head: Box::new(head), ops },
+    <head:Sum> <ops:("|" <Call>)+> => Expr::Piped(Box::new(Piped { head, ops })),
     Sum,
 };
 
-Operand<O, T>: (ArithOp, u32, Expr) = <at:@L> <op:O> <value:T> => (op, at.line, value);
+Operand<O, T>: (ArithOp, u32, Expr) = <at:@L> <op:O> <value:T> => (op, syntax::pos(toks, at).line, value);
 
 Sum: Expr = {
     <first:Product> <rest:Operand<sum, Product>+> => syntax::arith(first, rest),
@@ -117,8 +118,8 @@ Product: Expr = {
 };
 
 Unary: Expr = {
-    <at:@L> <op:sum> <value:Unary> => syntax::sign(op, at.line, value),
-    <a:Postfix> <at:@L> "**" <b:Unary> => syntax::power(a, at.line, b),
+    <at:@L> <op:sum> <value:Unary> => syntax::sign(op, syntax::pos(toks, at).line, value),
+    <a:Postfix> <at:@L> "**" <b:Unary> => syntax::power(a, syntax::pos(toks, at).line, b),
     Postfix,
 };
 
@@ -128,17 +129,17 @@ Postfix: Expr = {
 };
 
 IndexStep: IndexStep = {
-    <line:@L> "[" <at:Expr?> "]" => IndexStep { line: line.line, at, slice: None },
+    <line:@L> "[" <at:Expr?> "]" => IndexStep { line: syntax::pos(toks, line).line, at, slice: None },
     <line:@L> "[" <at:Expr?> ":" <stop:Expr?> <step:(":" <Expr?>)?> "]" => {
-        IndexStep { line: line.line, at, slice: Some((stop, step.flatten())) }
+        IndexStep { line: syntax::pos(toks, line).line, at, slice: Some((stop, step.flatten())) }
     },
 };
 
 Atom: Expr = {
     num => Expr::Literal(Val::Num(<>)),
     text => Expr::Literal(Val::Str(<>.to_string())),
-    <at:@L> <name:name> => syntax::name(name, at.line),
-    Call => Expr::Call(<>),
+    <at:@L> <name:name> => syntax::name(name, syntax::pos(toks, at).line),
+    Call => Expr::Call(Box::new(<>)),
     "(" ")" => Expr::Tuple(Vec::new()),
     "(" <Expr> ")" => Expr::Paren(Box::new(<>)),
     "(" <mut items:(<Expr> ",")+> <last:Expr?> ")" => {
@@ -147,7 +148,7 @@ Atom: Expr = {
     },
     "[" <List<Expr>> "]" => Expr::List(<>),
     <at:@L> "[" <item:Expr> <clauses:Clause+> "]" => {
-        Expr::Comprehension(Box::new(Comprehension { line: at.line, item, clauses }))
+        Expr::Comprehension(Box::new(Comprehension { line: syntax::pos(toks, at).line, item, clauses }))
     },
 };
 
@@ -156,18 +157,18 @@ Clause: Clause = "for" <targets:Targets> "in" <items:Expr> => Clause { <> };
 Targets: Targets = {
     <at:@L> <first:name> <rest:("," <name>)*> =>? {
         let unpack = !rest.is_empty();
-        syntax::targets(syntax::prepend(first, rest), unpack, at)
+        syntax::targets(syntax::prepend(first, rest), unpack, syntax::pos(toks, at))
     },
-    <at:@L> "(" <name:name> ")" =>? syntax::targets(vec![name], false, at),
+    <at:@L> "(" <name:name> ")" =>? syntax::targets(vec![name], false, syntax::pos(toks, at)),
     <at:@L> "(" <mut names:(<name> ",")+> <last:name?> ")" =>? {
         names.extend(last);
-        syntax::targets(names, true, at)
+        syntax::targets(names, true, syntax::pos(toks, at))
     },
 };
 
-Call: Call = <at:@L> <name:name> "(" <args:List<Arg>> ")" =>? syntax::call(name, args, at);
+Call: Call = <at:@L> <name:name> "(" <args:List<Arg>> ")" =>? syntax::call(name, args, syntax::pos(toks, at));
 
 Arg: Arg = {
-    <at:@L> <key:name> "=" <value:Expr> => Arg { key: Some(key), line: at.line, value },
-    <at:@L> <value:Expr> => Arg { key: None, line: at.line, value },
+    <at:@L> <key:name> "=" <value:Expr> => Arg { key: Some(key), line: syntax::pos(toks, at).line, value },
+    <at:@L> <value:Expr> => Arg { key: None, line: syntax::pos(toks, at).line, value },
 };

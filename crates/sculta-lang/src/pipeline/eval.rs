@@ -4,6 +4,7 @@
 use super::*;
 use crate::ast::{Compare, Comprehension, Expr, Index, IndexStep, Stmt, StmtKind};
 use crate::lexer::{ArithOp, Name, Names, Pos, BASE_LEVEL};
+use crate::math::NumberFn;
 use crate::syntax::depth_error;
 
 /// Variables and macros, by the number of their name.
@@ -45,7 +46,7 @@ impl Env {
         put(&mut self.vars, name.id as usize, value)
     }
 
-    fn function(&self, id: usize) -> Option<&Arc<Function>> {
+    pub(super) fn function(&self, id: usize) -> Option<&Arc<Function>> {
         self.macros.get(id)?.as_ref()
     }
 
@@ -116,8 +117,8 @@ impl Interpreter<'_> {
                 put(macros, name.id as usize, Some(Arc::clone(function)));
                 Ok(())
             }
-            StmtKind::Assert { check, message } => {
-                self.run_assert(check, message.as_ref(), stmt.line)
+            StmtKind::Assert(assert) => {
+                self.run_assert(&assert.check, assert.message.as_ref(), stmt.line)
             }
             StmtKind::Expr(expr) => self.run_expr(expr, stmt.line),
             StmtKind::Invalid(message) => Err(message.clone()),
@@ -214,10 +215,11 @@ impl Interpreter<'_> {
                     Expr::Name { name, .. } if self.scene.get_part(&name.text).is_ok() => {
                         return Ok(());
                     }
-                    Expr::Piped { head, ops } => head
+                    Expr::Piped(pipe) => pipe
+                        .head
                         .as_name()
                         .filter(|id| !id.starts_with('_'))
-                        .map(|id| (id, &*ops[0].name.text, ops.len() > 1)),
+                        .map(|id| (id, &*pipe.ops[0].name.text, pipe.ops.len() > 1)),
                     _ => None,
                 };
                 Err(crate::bare_expr::discarded_expr_error(line, head))
@@ -238,7 +240,7 @@ impl Interpreter<'_> {
         let ctx = format!("line {line}: assert");
         let (ok, detail) = if let Expr::Compare(cmp) = check {
             let (a, b) = (self.eval(&cmp.sides[0])?, self.eval(&cmp.sides[1])?);
-            eval_comparison(cmp.op, &a, &b, &ctx)?
+            (eval_comparison(cmp.op, &a, &b, &ctx)?, comparison_detail(cmp.op, &a, &b))
         } else {
             let ok = self.eval(check)?.as_bool(&ctx)?;
             (ok, "condition evaluated to false".to_string())
@@ -263,7 +265,7 @@ impl Interpreter<'_> {
     /// Evaluate `expr`, keeping what is known about its mesh for the operation that takes it.
     fn eval_certified(&mut self, expr: &Expr) -> Result<PipeVal, String> {
         match expr {
-            Expr::Piped { head, ops } => self.eval_pipe(head, ops),
+            Expr::Piped(pipe) => self.eval_pipe(&pipe.head, &pipe.ops),
             Expr::Name { name, line } => {
                 let val = self.read(name, *line)?;
                 let checks = match &val {
@@ -289,35 +291,35 @@ impl Interpreter<'_> {
         match expr {
             Expr::Literal(val) => Ok(val.clone()),
             Expr::Name { name, line } => self.read(name, *line),
-            Expr::Call(call) => self.eval_call(call),
+            Expr::Call(call) => match &call.math {
+                Some(math) => self.eval_math(call, *math),
+                None => self.eval_call(call),
+            },
             Expr::Paren(inner) => self.eval(inner),
-            Expr::Tuple(items) | Expr::List(items) => {
-                let items: Result<_, _> = items.iter().map(|item| self.eval(item)).collect();
-                Ok(Val::List(items?))
-            }
+            Expr::Tuple(items) | Expr::List(items) => self.eval_list(items),
             Expr::Comprehension(comp) => self.eval_comprehension(comp),
             Expr::Lambda(function) => Ok(Val::Lambda(Arc::clone(function))),
             Expr::Index(index) => self.eval_index(index),
-            Expr::Sign { negative, line, value } => {
-                let val = self.eval(value)?;
+            Expr::Sign(sign) => {
+                let val = self.eval(&sign.value)?;
                 match val {
-                    val if !negative => Ok(val),
+                    val if !sign.negative => Ok(val),
                     Val::Num(n) => Ok(Val::Num(-n)),
                     Val::Str(s) | Val::BareAxis(s) if matches!(&*s, "x" | "y" | "z") => {
                         Ok(Val::Str(format!("-{s}")))
                     }
-                    other => Ok(Val::Num(-other.as_num(&format!("line {line}: unary '-'"))?)),
+                    other => Ok(Val::Num(-other.as_num(&format!("line {}: unary '-'", sign.line))?)),
                 }
             }
-            Expr::Power { line, sides } => {
-                let (a, b) = (self.eval(&sides[0])?, self.eval(&sides[1])?);
-                let ctx = || format!("line {line}: '**'");
+            Expr::Power(power) => {
+                let (a, b) = (self.eval(&power.sides[0])?, self.eval(&power.sides[1])?);
+                let ctx = || format!("line {}: '**'", power.line);
                 let (a, b) = numbers(&a, &b, ctx)?;
                 finite(a.powf(b), ctx)
             }
-            Expr::Arith { first, rest } => {
-                let mut val = self.eval(first)?;
-                for (op, line, operand) in rest {
+            Expr::Arith(arith) => {
+                let mut val = self.eval(&arith.first)?;
+                for (op, line, operand) in &arith.rest {
                     let operand = self.eval(operand)?;
                     val = self.arith(*op, val, operand, *line)?;
                 }
@@ -341,17 +343,37 @@ impl Interpreter<'_> {
                 }
                 Ok(Val::Bool(false))
             }
-            Expr::Choice(_) | Expr::Piped { .. } => {
+            Expr::Choice(_) | Expr::Piped(_) => {
                 let (val, certs, _) = self.eval_certified(expr)?;
                 Ok(with_certificates(val, certs))
             }
         }
     }
 
+    fn eval_list(&mut self, items: &[Expr]) -> Result<Val, String> {
+        let mut out = Vec::with_capacity(items.len());
+        #[cfg(not(target_arch = "wasm32"))]
+        if items.iter().any(|item| match item {
+            Expr::Call(call) => call.math.is_none(),
+            item => matches!(item, Expr::Piped(_)),
+        }) {
+            let exprs: Vec<&Expr> = items.iter().collect();
+            self.run_items(&exprs, items.len(), &ListItems(items), &mut out);
+        }
+        for item in &items[out.len()..] {
+            out.push(self.eval(item)?);
+        }
+        Ok(Val::list(out))
+    }
+
     fn eval_compare(&mut self, cmp: &Compare) -> Result<Val, String> {
         let (a, b) = (self.eval(&cmp.sides[0])?, self.eval(&cmp.sides[1])?);
-        let ctx = format!("line {}: comparison", cmp.line);
-        Ok(Val::Bool(eval_comparison(cmp.op, &a, &b, &ctx)?.0))
+        // Two numbers cannot fail, so only other values pay for the text of the error.
+        let ctx = match (&a, &b) {
+            (Val::Num(_), Val::Num(_)) => String::new(),
+            _ => format!("line {}: comparison", cmp.line),
+        };
+        Ok(Val::Bool(eval_comparison(cmp.op, &a, &b, &ctx)?))
     }
 
     /// Value of a name on its own.
@@ -420,7 +442,7 @@ impl Interpreter<'_> {
                 Ok(Val::Str(text))
             }
             (ArithOp::Add, Val::List(xs), Val::List(ys)) => {
-                Ok(Val::List(pipe_expr::concat_lists(xs, ys, MAX_BATCH_POINTS, &ctx())?))
+                Ok(Val::list(pipe_expr::concat_lists(xs.into_vec(), &ys, MAX_BATCH_POINTS, &ctx())?))
             }
             (ArithOp::Add, Val::List(_), _) | (ArithOp::Add, _, Val::List(_)) => {
                 Err(format!("{}: '+' requires two numbers or two lists", ctx()))
@@ -483,9 +505,9 @@ impl Interpreter<'_> {
             })
         };
         let kind = match val {
-            Val::List(mut items) => {
+            Val::List(items) => {
                 let i = resolve(items.len(), "list")?;
-                return Ok(items.swap_remove(i));
+                return Ok(items[i].clone());
             }
             Val::Str(s) => {
                 let i = resolve(s.chars().count(), "string")?;
@@ -505,7 +527,7 @@ impl Interpreter<'_> {
     fn eval_comprehension(&mut self, comp: &Comprehension) -> Result<Val, String> {
         let mut out = Vec::new();
         self.eval_clauses(comp, 0, &mut out)?;
-        Ok(Val::List(out))
+        Ok(Val::list(out))
     }
 
     /// Run the loops of `comp` from number `depth` on.
@@ -531,15 +553,30 @@ impl Interpreter<'_> {
         let items = match &clause.items {
             Expr::Call(call) if &*call.name.text == "range" => {
                 let (pos, kw) = self.eval_args(&call.args)?;
-                pipe_expr::expand_range(pos, kw, MAX_COMP_ITERS, &ctx())?
+                pipe_expr::expand_range(pos, kw, MAX_COMP_ITERS, &ctx())?.into_iter().collect()
             }
             items => pipe_expr::expect_comp_list(self.eval(items)?, MAX_COMP_ITERS, &ctx())?,
         };
         let names = &clause.targets.names;
         let before: Vec<Option<Val>> = names.iter().map(|n| self.env.var(n).cloned()).collect();
         let count = items.len();
+        let mut first = 0;
+        // Outer loops have fewer, longer items.
+        #[cfg(not(target_arch = "wasm32"))]
+        if depth == 0 {
+            let mut lists = Vec::new();
+            let inner = comp.clauses[1..].iter().map(|clause| &clause.items);
+            let exprs: Vec<&Expr> = std::iter::once(&comp.item).chain(inner).collect();
+            let work = LoopItems { comp, items: &items, ctx: ctx() };
+            first = self.run_items(&exprs, count, &work, &mut lists);
+            for list in lists {
+                if let Val::List(list) = list {
+                    out.extend(list);
+                }
+            }
+        }
         let mut result = Ok(());
-        for (i, item) in items.into_iter().enumerate() {
+        for (i, item) in items.into_iter().enumerate().skip(first) {
             result = if clause.targets.unpack {
                 pipe_expr::unpack_comp_item(item, names.len(), i, count, &ctx()).map(|values| {
                     for (name, value) in names.iter().zip(values) {
@@ -561,15 +598,13 @@ impl Interpreter<'_> {
         result
     }
 
-    fn eval_args(&mut self, args: &[Arg]) -> Result<(Vec<Val>, HashMap<String, Val>), String> {
+    fn eval_args(&mut self, args: &[Arg]) -> Result<(Vec<Val>, KwArgs), String> {
         let mut pos = Vec::with_capacity(args.len());
-        let mut kw = HashMap::new();
+        let mut kw = KwArgs::default();
         for arg in args {
             let val = self.eval(&arg.value)?;
             match &arg.key {
-                Some(key) => {
-                    kw.insert(key.text.to_string(), val);
-                }
+                Some(key) => kw.0.push((Arc::clone(&key.text), val)),
                 None => pos.push(val),
             }
         }
@@ -577,7 +612,7 @@ impl Interpreter<'_> {
     }
 
     /// Arguments of `call`, noting the parts that a boolean takes apart.
-    fn eval_call_args(&mut self, call: &Call) -> Result<(Vec<Val>, HashMap<String, Val>), String> {
+    fn eval_call_args(&mut self, call: &Call) -> Result<(Vec<Val>, KwArgs), String> {
         self.check_level(call.at)?;
         let name = &*call.name.text;
         let is_bool = is_boolean_op(name) || is_smooth_boolean_op(name);
@@ -587,9 +622,34 @@ impl Interpreter<'_> {
         args
     }
 
+    /// A function of numbers, without collecting its arguments. Anything else, errors included,
+    /// goes to the function itself.
+    fn eval_math(&mut self, call: &Call, math: NumberFn) -> Result<Val, String> {
+        self.check_level(call.at)?;
+        let mut numbers = [0.0; NumberFn::MAX_ARGS];
+        for (i, arg) in call.args.iter().enumerate() {
+            let val = self.eval(&arg.value)?;
+            let Val::Num(n) = val else {
+                let mut pos: Vec<Val> = numbers[..i].iter().copied().map(Val::Num).collect();
+                pos.push(val);
+                for arg in &call.args[i + 1..] {
+                    pos.push(self.eval(&arg.value)?);
+                }
+                return self.call_by_name(call, pos, KwArgs::default());
+            };
+            numbers[i] = n;
+        }
+        let numbers = &numbers[..call.args.len()];
+        let result = math.call(numbers);
+        if result.is_finite() {
+            return Ok(Val::Num(result));
+        }
+        let pos = numbers.iter().copied().map(Val::Num).collect();
+        self.call_by_name(call, pos, KwArgs::default())
+    }
+
     fn eval_call(&mut self, call: &Call) -> Result<Val, String> {
         let name = &*call.name.text;
-        let line = call.at.line as usize;
         let (pos, kw) = self.eval_call_args(call)?;
         if is_inplace_refinement_op(name) {
             if let Some(source) = ArgNames(&call.args).pos(0) {
@@ -598,14 +658,23 @@ impl Interpreter<'_> {
                 }
             }
         }
-        if let Some(function) = self.env.function(call.name.id as usize) {
-            let function = Arc::clone(function);
-            return self
-                .call_macro(name, &function, pos, kw, call.at)
-                .map_err(|err| attach_topic_usage_hint(name, err));
+        self.call_by_name(call, pos, kw)
+    }
+
+    fn call_by_name(
+        &mut self,
+        call: &Call,
+        pos: Vec<Val>,
+        kw: KwArgs,
+    ) -> Result<Val, String> {
+        let name = &*call.name.text;
+        match self.env.function(call.name.id as usize).map(Arc::clone) {
+            Some(function) => self.call_macro(name, &function, pos, kw, call.at),
+            None => {
+                self.eval_builtin(name, pos, kw, ArgNames(&call.args), call.at.line as usize)
+            }
         }
-        self.eval_builtin(name, pos, kw, ArgNames(&call.args), line)
-            .map_err(|err| attach_topic_usage_hint(name, err))
+        .map_err(|err| attach_topic_usage_hint(name, err))
     }
 
     fn eval_pipe(&mut self, head: &Expr, ops: &[Call]) -> Result<PipeVal, String> {
@@ -695,7 +764,7 @@ impl Interpreter<'_> {
         name: &str,
         function: &Function,
         pos: Vec<Val>,
-        mut kw: HashMap<String, Val>,
+        mut kw: KwArgs,
         at: Pos,
     ) -> Result<Val, String> {
         let ctx = format!("line {}: {name}()", at.line);
@@ -788,6 +857,53 @@ impl Interpreter<'_> {
         }
     }
 
+    /// What `fn=` gives for each corner of the `faces` of `mesh`: `(face, values)` in order.
+    pub(super) fn eval_corners<T: Send>(
+        &mut self,
+        function: &Val,
+        mesh: &PolyMesh,
+        faces: Option<&FaceSelector>,
+        ctx: &str,
+        line: usize,
+        convert: impl Fn(Val) -> Result<T, String> + Sync,
+    ) -> Result<Vec<(usize, Vec<T>)>, String> {
+        let function = self.resolve_callable(function, ctx)?;
+        let mut faces = match faces {
+            Some(selector) => selector.select(mesh),
+            None => (0..mesh.faces.len()).collect(),
+        };
+        faces.retain(|&f| f < mesh.faces.len());
+        faces.sort_unstable();
+        faces.dedup();
+        let corners: usize = faces.iter().map(|&f| mesh.faces[f].verts.len()).sum();
+        if corners > MAX_LAMBDA_EVALS {
+            return Err(format!(
+                "{ctx}: fn= corner evaluation count exceeds limit ({MAX_LAMBDA_EVALS})"
+            ));
+        }
+        let (normals, starts) = mesh.compute_corner_normals_flat();
+        let point = |p: Vec3| Val::list(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)]);
+        let run = |this: &mut Interpreter<'_>, faces: &[usize]| {
+            let mut out = Vec::with_capacity(faces.len());
+            for &f in faces {
+                let face_normal = mesh.face_normal(f);
+                let mut values = Vec::with_capacity(mesh.faces[f].verts.len());
+                for (corner, &v) in mesh.faces[f].verts.iter().enumerate() {
+                    let normal = normals.get(starts[f] + corner).copied().unwrap_or(face_normal);
+                    let args = [point(mesh.verts[v]), point(normal)];
+                    values.push(convert(this.call_function(&function, args, line)?)?);
+                }
+                out.push((f, values));
+            }
+            Ok(out)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(parts) = self.run_ranges(&function, faces.len(), |this, range| run(this, &faces[range])) {
+            return Ok(parts.into_iter().flatten().collect());
+        }
+        run(self, &faces)
+    }
+
     /// Call a lambda, or a macro used as one, from an operation at `line`.
     pub(super) fn call_function(
         &mut self,
@@ -807,6 +923,50 @@ impl Interpreter<'_> {
             }
             this.eval(&function.body)
         })
+    }
+}
+
+/// Items of a list as written.
+#[cfg(not(target_arch = "wasm32"))]
+struct ListItems<'e>(&'e [Expr]);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl branches::ItemWork for ListItems<'_> {
+    fn bindings(&self, _: usize) -> Option<Vec<(Name, Val)>> {
+        Some(Vec::new())
+    }
+
+    fn eval(&self, interpreter: &mut Interpreter<'_>, i: usize) -> Result<Val, String> {
+        interpreter.eval(&self.0[i])
+    }
+}
+
+/// Rounds of the first loop of a comprehension. Each one gives the list of its items.
+#[cfg(not(target_arch = "wasm32"))]
+struct LoopItems<'e> {
+    comp: &'e Comprehension,
+    items: &'e [Val],
+    ctx: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl branches::ItemWork for LoopItems<'_> {
+    fn bindings(&self, i: usize) -> Option<Vec<(Name, Val)>> {
+        let targets = &self.comp.clauses[0].targets;
+        let item = self.items[i].clone();
+        let values = if targets.unpack {
+            let (want, count) = (targets.names.len(), self.items.len());
+            pipe_expr::unpack_comp_item(item, want, i, count, &self.ctx).ok()?
+        } else {
+            vec![item]
+        };
+        Some(targets.names.iter().cloned().zip(values).collect())
+    }
+
+    fn eval(&self, interpreter: &mut Interpreter<'_>, _: usize) -> Result<Val, String> {
+        let mut out = Vec::new();
+        interpreter.eval_clauses(self.comp, 1, &mut out)?;
+        Ok(Val::list(out))
     }
 }
 

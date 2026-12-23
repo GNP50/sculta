@@ -12,7 +12,7 @@ pub use native::{limit, Helpers};
 /// Split `0..len` into ranges, run `work` on each and return the results in order. `micros` is
 /// about how long the whole takes on one thread. On WebAssembly there is one range.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn map_ranges<T>(len: usize, _micros: usize, work: impl Fn(Range<usize>) -> T) -> Vec<T> {
+pub fn map_ranges<T>(len: usize, _micros: usize, work: impl Fn(Range<usize>) -> T) -> Vec<T> {
     vec![work(0..len)]
 }
 
@@ -21,7 +21,7 @@ pub(crate) fn map_ranges<T>(len: usize, _micros: usize, work: impl Fn(Range<usiz
 const MICROS_PER_THREAD: usize = 300;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn map_ranges<T: Send>(
+pub fn map_ranges<T: Send>(
     len: usize,
     micros: usize,
     work: impl Fn(Range<usize>) -> T + Sync,

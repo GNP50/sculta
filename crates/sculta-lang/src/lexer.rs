@@ -201,8 +201,6 @@ impl Token {
 /// Where a token stands.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Pos {
-    /// Position in the token list.
-    pub(crate) index: u32,
     pub(crate) line: u32,
     /// Evaluator levels around an operand that starts here.
     pub(crate) level: u32,
@@ -467,7 +465,7 @@ fn keyword(toks: &[Lexeme], i: usize) -> Option<Token> {
     })
 }
 
-/// Tell keywords and lambdas apart, and number the tokens and their levels.
+/// Tell keywords and lambdas apart, and give every token its level.
 fn classify(toks: &mut [Lexeme]) {
     let mut around: Vec<Nesting> = Vec::new();
     let mut nesting = Nesting::new(BASE_LEVEL);
@@ -477,7 +475,6 @@ fn classify(toks: &mut [Lexeme]) {
         } else if toks[i].token == Token::LParen && opens_lambda(toks, i) {
             toks[i].token = Token::LambdaParen;
         }
-        toks[i].pos.index = i as u32;
         toks[i].pos.level = nesting.level();
         match &toks[i].token {
             Token::LParen | Token::LambdaParen | Token::LBracket => {

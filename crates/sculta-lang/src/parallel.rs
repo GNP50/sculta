@@ -50,7 +50,7 @@ const PIPE_ONLY: &[&str] = &["smooth", "flat"];
 
 /// What calling a function that the script does not define means for the plan.
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Value,
     Light,
     Heavy,
@@ -59,6 +59,15 @@ enum Kind {
 }
 
 impl Kind {
+    /// `piped` tells `mesh | smooth()` from `smooth()`.
+    pub(crate) fn of_call(name: &str, piped: bool) -> Self {
+        if !piped && PIPE_ONLY.contains(&name) {
+            Kind::Barrier
+        } else {
+            Self::of(name)
+        }
+    }
+
     fn of(name: &str) -> Self {
         if VALUES.contains(&name) {
             Kind::Value
@@ -88,14 +97,15 @@ pub(crate) struct Region {
 pub(crate) struct Node {
     /// Position of the statement in the script.
     pub(crate) stmt: usize,
-    pub(crate) target: Name,
+    /// Variable it assigns. A list item has none.
+    pub(crate) target: Option<Name>,
     /// Every name the statement can read, its target included.
     pub(crate) reads: Vec<Read>,
     /// Statements it waits for, by position in the region.
     pub(crate) deps: Vec<usize>,
     /// Operation ids it is expected to take, when the text alone says so.
     pub(crate) ops: Option<u32>,
-    heavy: bool,
+    pub(crate) heavy: bool,
 }
 
 #[derive(Debug)]
@@ -112,6 +122,10 @@ struct Names<'a> {
     /// Functions called, and whether each is a pipe operation.
     calls: Vec<(&'a Name, bool)>,
     lambda: bool,
+    /// Names passed as `fn=`: a string there names a macro.
+    functions: Vec<&'a Name>,
+    /// A `fn=` that is neither a name nor a lambda.
+    other_function: bool,
 }
 
 impl<'a> Names<'a> {
@@ -124,12 +138,25 @@ impl<'a> Names<'a> {
     fn visit(&mut self, expr: &'a Expr) {
         match expr {
             Expr::Name { name, .. } => self.reads.push(name),
-            Expr::Call(call) => self.calls.push((&call.name, false)),
-            Expr::Piped { ops, .. } => self.calls.extend(ops.iter().map(|op| (&op.name, true))),
+            Expr::Call(call) => self.call(call, false),
+            Expr::Piped(pipe) => pipe.ops.iter().for_each(|op| self.call(op, true)),
             Expr::Lambda(_) => self.lambda = true,
             _ => {}
         }
         expr.for_each_child(&mut |child| self.visit(child));
+    }
+
+    fn call(&mut self, call: &'a Call, piped: bool) {
+        self.calls.push((&call.name, piped));
+        for arg in &call.args {
+            if arg.key.as_ref().is_some_and(|key| &*key.text == "fn") {
+                match &arg.value {
+                    Expr::Name { name, .. } => self.functions.push(name),
+                    Expr::Lambda(_) => {}
+                    _ => self.other_function = true,
+                }
+            }
+        }
     }
 }
 
@@ -184,6 +211,10 @@ impl<'a> Definitions<'a> {
                     }
                 }
             }
+            let known = |name: &&Name| {
+                self.macros.contains_key(&name.id) || self.functions.contains_key(&name.id)
+            };
+            out.barrier |= names.other_function || !names.functions.iter().all(|n| known(n));
             for &name in &names.reads {
                 out.names.insert(name.id, name);
                 for table in [&self.macros, &self.functions] {
@@ -203,8 +234,8 @@ impl<'a> Definitions<'a> {
     fn ops(&self, expr: &Expr) -> Option<u32> {
         let own = match expr {
             Expr::Call(call) => self.call_ops(call)?,
-            Expr::Piped { ops, .. } => {
-                ops.iter().map(|op| self.call_ops(op)).sum::<Option<u32>>()?
+            Expr::Piped(pipe) => {
+                pipe.ops.iter().map(|op| self.call_ops(op)).sum::<Option<u32>>()?
             }
             _ => 0,
         };
@@ -231,7 +262,7 @@ impl<'a> Definitions<'a> {
             // The union of a list depends on its length.
             [Arg { value, .. }] if matches!(&*call.name.text, "add" | "union" | "merge") => {
                 match value.unwrap_parens() {
-                    Expr::Name { .. } | Expr::Call(_) | Expr::Piped { .. } => Some(1),
+                    Expr::Name { .. } | Expr::Call(_) | Expr::Piped(_) => Some(1),
                     _ => None,
                 }
             }
@@ -259,10 +290,12 @@ impl Plan {
                     defs.macros.insert(name.id, names);
                     continue;
                 }
-                StmtKind::Assert { .. } | StmtKind::Expr(_) => {
+                StmtKind::Assert(_) | StmtKind::Expr(_) => {
                     plan.close(&mut open);
                     let exprs = match &stmt.kind {
-                        StmtKind::Assert { check, message } => vec![check, message.as_ref().unwrap_or(check)],
+                        StmtKind::Assert(assert) => {
+                            std::iter::once(&assert.check).chain(&assert.message).collect()
+                        }
                         StmtKind::Expr(expr) => vec![expr],
                         _ => Vec::new(),
                     };
@@ -288,7 +321,7 @@ impl Plan {
                 reads.sort_unstable_by_key(|name| name.id);
                 open.push(Node {
                     stmt: i,
-                    target: target.clone(),
+                    target: Some(target.clone()),
                     reads: reads
                         .into_iter()
                         .map(|name| Read { name: name.clone(), from: None })
@@ -332,7 +365,7 @@ impl Plan {
             node.deps.dedup();
             let before = node.deps.iter().map(|&d| chain[d]).max().unwrap_or(0);
             chain[i] = before + usize::from(node.heavy);
-            writer.insert(node.target.id, i);
+            writer.extend(node.target.as_ref().map(|target| (target.id, i)));
         }
         let heavy = nodes.iter().filter(|n| n.heavy).count();
         if heavy > chain.iter().copied().max().unwrap_or(0) {
@@ -428,11 +461,12 @@ impl<F: Fn(usize) -> Step + Sync> Pool<'_, F> {
     }
 }
 
-/// Run every node after its dependencies, on this thread and the helpers that are free.
+/// Run every node after its dependencies, on this thread and `helpers`.
 /// Returns how many nodes from the start finished: all of them, unless one failed.
 pub(crate) fn run_graph(
     nodes: &[Node],
     readers: &[Vec<usize>],
+    helpers: &Helpers,
     run: impl Fn(usize) -> Step + Sync,
 ) -> usize {
     let waiting: Vec<usize> = nodes.iter().map(|n| n.deps.len()).collect();
@@ -450,7 +484,6 @@ pub(crate) fn run_graph(
         readers,
         run,
     };
-    let helpers = Helpers::borrow(nodes.iter().filter(|n| n.heavy).count().saturating_sub(1));
     std::thread::scope(|scope| {
         for _ in 0..helpers.count() {
             // With fewer threads than asked for, the others do the work.

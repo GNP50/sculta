@@ -1,7 +1,6 @@
 //! Expression and list-comprehension helpers for `Sculta-Pipe`.
 
-use crate::pipeline::Val;
-use std::collections::HashMap;
+use crate::pipeline::{KwArgs, List, Val};
 
 /// Normalizes `-0.0` to `0.0` so zero never prints or exports as `-0`.
 pub(crate) fn no_negative_zero(v: f64) -> f64 {
@@ -53,7 +52,7 @@ fn whole_int(v: f64, ctx: &str) -> Result<i64, String> {
 /// Parses and expands `range(stop)` / `range(start, stop[, step])` for list comprehensions.
 pub(crate) fn expand_range(
     pos: Vec<Val>,
-    kw: HashMap<String, Val>,
+    kw: KwArgs,
     max_iters: usize,
     ctx: &str,
 ) -> Result<Vec<Val>, String> {
@@ -103,7 +102,7 @@ pub(crate) fn expand_range(
 }
 
 /// Extracts a list iterable for `[expr for x in list]`, enforcing `max_iters`.
-pub(crate) fn expect_comp_list(val: Val, max_iters: usize, ctx: &str) -> Result<Vec<Val>, String> {
+pub(crate) fn expect_comp_list(val: Val, max_iters: usize, ctx: &str) -> Result<List, String> {
     let items = match val {
         Val::List(items) => items,
         Val::Num(n) => {
@@ -153,7 +152,7 @@ pub(crate) fn unpack_comp_item(
     let at = format!("{ctx}: element {} of {count}", idx + 1);
     let unit = if want == 1 { "value" } else { "values" };
     match item {
-        Val::List(values) if values.len() == want => Ok(values),
+        Val::List(values) if values.len() == want => Ok(values.into_vec()),
         Val::List(values) => Err(format!("{at} has {} values, expected {want}", values.len())),
         Val::Num(n) => Err(format!("{at} is number '{n}', expected {want} {unit}")),
         Val::Bool(b) => Err(format!("{at} is bool '{b}', expected {want} {unit}")),
@@ -168,7 +167,7 @@ pub(crate) fn unpack_comp_item(
 /// Concatenates two lists (`[..] + [..]`), enforcing `max_len`.
 pub(crate) fn concat_lists(
     mut lhs: Vec<Val>,
-    rhs: Vec<Val>,
+    rhs: &[Val],
     max_len: usize,
     ctx: &str,
 ) -> Result<Vec<Val>, String> {
@@ -178,7 +177,7 @@ pub(crate) fn concat_lists(
             "{ctx}: concatenated list length ({total}) exceeds limit ({max_len}). Keep combined lists at {max_len} items or fewer, or split into separate statements"
         ));
     }
-    lhs.extend(rhs);
+    lhs.extend_from_slice(rhs);
     Ok(lhs)
 }
 

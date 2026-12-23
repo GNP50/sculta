@@ -9,6 +9,7 @@
 
 use crate::ast::{first_arg_label, Arg, Call, Function, Stmt};
 use crate::lexer::{CmpOp, Names};
+use crate::math::NumberFn;
 use crate::pipe_expr;
 use crate::syntax::parse;
 use sculta_core::boolean::BoolOp;
@@ -41,15 +42,43 @@ impl<'e> ArgNames<'e> {
     }
 }
 
-/// Lookup of a named argument that has aliases.
-trait NamedArgs {
-    /// Value of the first of `names` that the call passed.
-    fn get_any(&self, names: &[&str]) -> Option<&Val>;
-}
+/// Keyword arguments of a call, in the order written. Calls pass few, so a scan beats hashing.
+#[derive(Default)]
+pub(crate) struct KwArgs(Vec<(Arc<str>, Val)>);
 
-impl NamedArgs for HashMap<String, Val> {
+impl KwArgs {
+    fn get(&self, name: &str) -> Option<&Val> {
+        self.0.iter().find(|(key, _)| **key == *name).map(|(_, val)| val)
+    }
+
+    /// Value of the first of `names` that the call passed.
     fn get_any(&self, names: &[&str]) -> Option<&Val> {
         names.iter().find_map(|&name| self.get(name))
+    }
+
+    fn contains_key(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    fn remove(&mut self, name: &str) -> Option<Val> {
+        let i = self.0.iter().position(|(key, _)| **key == *name)?;
+        Some(self.0.remove(i).1)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(key, _)| &**key)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Val> {
+        self.0.iter().map(|(_, val)| val)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
@@ -60,6 +89,49 @@ type CachedChecks = (
 type PipeVal = (Val, Option<(bool, bool)>, CachedChecks);
 type CertifiedMesh = (PolyMesh, Option<(bool, bool)>, CachedChecks);
 
+/// Values of a list or tuple.
+#[derive(Debug, Clone)]
+pub(crate) struct List(Arc<Vec<Val>>);
+
+impl List {
+    /// The values, copied only when something else holds the list too.
+    pub(crate) fn into_vec(self) -> Vec<Val> {
+        Arc::unwrap_or_clone(self.0)
+    }
+}
+
+impl std::ops::Deref for List {
+    type Target = [Val];
+
+    fn deref(&self) -> &[Val] {
+        &self.0
+    }
+}
+
+impl IntoIterator for List {
+    type Item = Val;
+    type IntoIter = std::vec::IntoIter<Val>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_vec().into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a List {
+    type Item = &'a Val;
+    type IntoIter = std::slice::Iter<'a, Val>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl FromIterator<Val> for List {
+    fn from_iter<I: IntoIterator<Item = Val>>(items: I) -> Self {
+        List(Arc::new(items.into_iter().collect()))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Val {
     Num(f64),
@@ -67,7 +139,8 @@ pub(crate) enum Val {
     Str(String),
     /// A selector is string-like, but numeric errors should distinguish x from "x".
     BareAxis(String),
-    List(Vec<Val>),
+    /// Shared, so reading a list costs no copy of it.
+    List(List),
     /// Shared with the scene part and the variable it came from, so reading a part into a
     /// boolean costs no copy of its mesh.
     Mesh(Arc<PolyMesh>),
@@ -76,6 +149,10 @@ pub(crate) enum Val {
 }
 
 impl Val {
+    pub(crate) fn list(items: Vec<Val>) -> Self {
+        Val::List(List(Arc::new(items)))
+    }
+
     fn hash_content(&self, key: &mut OpKeyBuilder) {
         match self {
             Val::Num(n) => {
@@ -265,7 +342,7 @@ pub(crate) const MAX_PARSE_DEPTH: u32 = 128;
 const MAX_BATCH_POINTS: usize = 512;
 
 /// Every item of a non-empty list as a mesh (a list piped or passed where a mesh is expected).
-fn mesh_list(items: Vec<Val>, ctx: &str) -> Result<Vec<PolyMesh>, String> {
+fn mesh_list(items: List, ctx: &str) -> Result<Vec<PolyMesh>, String> {
     if items.is_empty() {
         return Err(format!("{ctx}: expected mesh, got an empty list"));
     }
@@ -432,7 +509,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 fn check_allowed_kwargs(
-    kw: &HashMap<String, Val>,
+    kw: &KwArgs,
     allowed: &[&str],
     ctx: &str,
 ) -> Result<(), String> {
@@ -441,7 +518,6 @@ fn check_allowed_kwargs(
     }
     let mut unknown: Vec<&str> = kw
         .keys()
-        .map(|k| k.as_str())
         .filter(|k| !allowed.contains(k))
         .collect();
     if unknown.is_empty() {
@@ -715,7 +791,7 @@ fn check_positional_count(
 fn check_positional_slots(
     n: usize,
     slots: &[&str],
-    kw: &HashMap<String, Val>,
+    kw: &KwArgs,
     ctx: &str,
 ) -> Result<(), String> {
     if n > slots.len() {
@@ -1236,6 +1312,9 @@ struct Interpreter<'a> {
     /// Statements to run side by side.
     #[cfg(not(target_arch = "wasm32"))]
     plan: crate::parallel::Plan,
+    /// Microseconds an item of each list took the last time, by the address of its expression.
+    #[cfg(not(target_arch = "wasm32"))]
+    item_micros: HashMap<usize, f64>,
 }
 
 #[inline]
@@ -1290,7 +1369,7 @@ fn apply_slice(
     match val {
         Val::List(items) => {
             let idxs = slice_indices(items.len(), start, stop, step);
-            Ok(Val::List(idxs.into_iter().map(|i| items[i].clone()).collect()))
+            Ok(Val::list(idxs.into_iter().map(|i| items[i].clone()).collect()))
         }
         Val::Str(s) => {
             let chars: Vec<char> = s.chars().collect();
@@ -1336,13 +1415,13 @@ fn parse_curve_points(val: &Val, ctx: &str) -> Result<(Vec<Vec3>, bool), String>
 }
 
 fn curve_points_to_val(pts: Vec<Vec3>, is_2d: bool) -> Val {
-    Val::List(
+    Val::list(
         pts.into_iter()
             .map(|p| {
                 if is_2d {
-                    Val::List(vec![Val::Num(p.x), Val::Num(p.y)])
+                    Val::list(vec![Val::Num(p.x), Val::Num(p.y)])
                 } else {
-                    Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)])
+                    Val::list(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)])
                 }
             })
             .collect(),
@@ -1444,9 +1523,9 @@ fn is_sketch_pipe_op(name: &str) -> bool {
 }
 
 fn loop_2d_to_val(pts: Vec<(f64, f64)>) -> Val {
-    Val::List(
+    Val::list(
         pts.into_iter()
-            .map(|(x, y)| Val::List(vec![Val::Num(x), Val::Num(y)]))
+            .map(|(x, y)| Val::list(vec![Val::Num(x), Val::Num(y)]))
             .collect(),
     )
 }
@@ -1455,81 +1534,61 @@ fn region_2d_to_val(mut loops: Vec<Vec<(f64, f64)>>) -> Val {
     if loops.len() == 1 {
         loop_2d_to_val(loops.remove(0))
     } else {
-        Val::List(loops.into_iter().map(loop_2d_to_val).collect())
+        Val::list(loops.into_iter().map(loop_2d_to_val).collect())
     }
 }
 
-fn eval_comparison(op: CmpOp, lhs: &Val, rhs: &Val, ctx: &str) -> Result<(bool, String), String> {
+fn eval_comparison(op: CmpOp, lhs: &Val, rhs: &Val, ctx: &str) -> Result<bool, String> {
     let sym = op.symbol();
+    // Values without an order.
+    let equality = |equal: bool, kind: &str| match op {
+        CmpOp::Eq => Ok(equal),
+        CmpOp::Ne => Ok(!equal),
+        _ => Err(format!(
+            "{ctx}: operator '{sym}' is not valid for {kind} (use '==' or '!=')"
+        )),
+    };
     match (lhs, rhs) {
-        (Val::Num(a), Val::Num(b)) => {
+        (&Val::Num(a), &Val::Num(b)) => {
             if !a.is_finite() || !b.is_finite() {
                 return Err(format!("{ctx}: non-finite number in comparison ({a} {sym} {b})"));
             }
             let tol = 1e-9 * (1.0 + a.abs().max(b.abs()));
-            let ok = match op {
+            Ok(match op {
                 CmpOp::Eq => (a - b).abs() <= tol,
                 CmpOp::Ne => (a - b).abs() > tol,
                 CmpOp::Lt => a < b,
-                CmpOp::Le => *a <= b + 1e-12,
+                CmpOp::Le => a <= b + 1e-12,
                 CmpOp::Gt => a > b,
-                CmpOp::Ge => *a >= b - 1e-12,
-            };
-            let detail = format!("expected {a:.6} {sym} {b:.6} (delta={:+.6})", a - b);
-            Ok((ok, detail))
+                CmpOp::Ge => a >= b - 1e-12,
+            })
         }
-        (Val::Bool(a), Val::Bool(b)) => {
-            let ok = match op {
-                CmpOp::Eq => a == b,
-                CmpOp::Ne => a != b,
-                _ => {
-                    return Err(format!(
-                        "{ctx}: operator '{sym}' is not valid for booleans (use '==' or '!=')"
-                    ))
-                }
-            };
-            Ok((ok, format!("expected {a} {sym} {b}")))
-        }
+        (Val::Bool(a), Val::Bool(b)) => equality(a == b, "booleans"),
         (Val::List(a), Val::List(b)) => {
-            let eq = if a.len() != b.len() {
-                false
-            } else {
-                let mut all_eq = true;
-                for (x, y) in a.iter().zip(b.iter()) {
-                    let (item_eq, _) = eval_comparison(CmpOp::Eq, x, y, ctx)?;
-                    if !item_eq {
-                        all_eq = false;
-                        break;
-                    }
-                }
-                all_eq
-            };
-            let ok = match op {
-                CmpOp::Eq => eq,
-                CmpOp::Ne => !eq,
-                _ => {
-                    return Err(format!(
-                        "{ctx}: operator '{sym}' is not valid for lists (use '==' or '!=')"
-                    ))
-                }
-            };
-            Ok((ok, format!("expected list (len {}) {sym} list (len {})", a.len(), b.len())))
+            let mut equal = a.len() == b.len();
+            for (x, y) in a.iter().zip(b) {
+                equal = equal && eval_comparison(CmpOp::Eq, x, y, ctx)?;
+            }
+            equality(equal, "lists")
         }
-        (Val::Str(a), Val::Str(b)) => {
-            let ok = match op {
-                CmpOp::Eq => a == b,
-                CmpOp::Ne => a != b,
-                _ => {
-                    return Err(format!(
-                        "{ctx}: operator '{sym}' is not valid for strings (use '==' or '!=')"
-                    ))
-                }
-            };
-            Ok((ok, format!("expected \"{a}\" {sym} \"{b}\"")))
+        (Val::Str(a), Val::Str(b)) => equality(a == b, "strings"),
+        _ => Err(format!("{ctx}: cannot compare incompatible values with '{sym}'")),
+    }
+}
+
+/// What a failed `assert` says about the comparison.
+fn comparison_detail(op: CmpOp, lhs: &Val, rhs: &Val) -> String {
+    let sym = op.symbol();
+    match (lhs, rhs) {
+        (Val::Num(a), Val::Num(b)) => {
+            format!("expected {a:.6} {sym} {b:.6} (delta={:+.6})", a - b)
         }
-        _ => Err(format!(
-            "{ctx}: cannot compare incompatible values with '{sym}'"
-        )),
+        (Val::Bool(a), Val::Bool(b)) => format!("expected {a} {sym} {b}"),
+        (Val::List(a), Val::List(b)) => {
+            format!("expected list (len {}) {sym} list (len {})", a.len(), b.len())
+        }
+        (Val::Str(a), Val::Str(b)) => format!("expected \"{a}\" {sym} \"{b}\""),
+        _ => String::new(),
     }
 }
 
@@ -1583,6 +1642,8 @@ impl<'a> Interpreter<'a> {
             name_only_mats: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             plan: crate::parallel::Plan::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            item_micros: HashMap::new(),
         }
     }
 
@@ -1672,7 +1733,7 @@ impl<'a> Interpreter<'a> {
         &mut self,
         name: &str,
         pos: Vec<Val>,
-        kw: HashMap<String, Val>,
+        kw: KwArgs,
         arg_names: ArgNames<'_>,
         line: usize,
     ) -> Result<Val, String> {
@@ -1706,54 +1767,38 @@ impl<'a> Interpreter<'a> {
 
         // Math helpers & spatial inspection queries
         match name {
-            "sqrt" => {
-                return Ok(Val::Num(check_finite(
-                    get_num(0, "x", None)?.sqrt(),
-                    "sqrt",
-                )?))
-            }
-            "sin" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.sin(), "sin")?)),
-            "cos" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.cos(), "cos")?)),
-            "tan" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.tan(), "tan")?)),
-            "asin" => {
-                return Ok(Val::Num(check_finite(
-                    get_num(0, "x", None)?.asin(),
-                    "asin",
-                )?))
-            }
-            "acos" => {
-                return Ok(Val::Num(check_finite(
-                    get_num(0, "x", None)?.acos(),
-                    "acos",
-                )?))
-            }
-            "atan" => {
-                return Ok(Val::Num(check_finite(
-                    get_num(0, "x", None)?.atan(),
-                    "atan",
-                )?))
-            }
-            "atan2" => {
-                let y = get_num(0, "y", None)?;
-                let x = get_num(1, "x", None)?;
-                return Ok(Val::Num(check_finite(y.atan2(x), "atan2")?));
-            }
-            "abs" => return Ok(Val::Num(get_num(0, "x", None)?.abs())),
-            "deg" => {
-                return Ok(Val::Num(check_finite(
-                    get_num(0, "x", None)?.to_degrees(),
-                    "deg",
-                )?))
-            }
-            "rad" => return Ok(Val::Num(get_num(0, "x", None)?.to_radians())),
-            "floor" | "ceil" | "round" => {
-                let x = get_num(0, "x", None)?;
-                let r = match name {
-                    "floor" => x.floor(),
-                    "ceil" => x.ceil(),
-                    _ => x.round(),
+            "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "abs" | "deg"
+            | "rad" | "floor" | "ceil" | "round" | "clamp" | "lerp" | "smoothstep" | "sign"
+            | "exp" | "log" | "hypot" | "pow" => {
+                let keys: &[&[&str]] = match name {
+                    "atan2" => &[&["y"], &["x"]],
+                    "clamp" => &[&["x"], &["lo"], &["hi"]],
+                    "lerp" => &[&["a"], &["b"], &["t"]],
+                    "smoothstep" => &[&["edge0", "e0"], &["edge1", "e1"], &["x"]],
+                    "hypot" => &[&["a", "x"], &["b", "y"]],
+                    "pow" => &[&["base"], &["exp"]],
+                    _ => &[&["x"]],
                 };
-                return finite_result(r, &ctx);
+                let numbered = keys.iter().enumerate();
+                let args = numbered
+                    .map(|(i, keys)| get_num_any(i, keys, None))
+                    .collect::<Result<Vec<f64>, String>>()?;
+                match (name, &args[..]) {
+                    ("clamp", [_, lo, hi]) if lo > hi => {
+                        return Err(format!("{ctx}: lo ({lo}) must not be greater than hi ({hi})"));
+                    }
+                    ("smoothstep", [e0, e1, _]) if (e1 - e0).abs() <= 1e-15 => {
+                        return Err(format!("{ctx}: edge0 and edge1 must differ"));
+                    }
+                    _ => {}
+                }
+                let result = NumberFn::of(name).map_or(f64::NAN, |f| f.call(&args));
+                let trigonometric = matches!(
+                    name,
+                    "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "deg"
+                );
+                let ctx = if trigonometric { name } else { &ctx };
+                return Ok(Val::Num(check_finite(result, ctx)?));
             }
             "min" | "max" => {
                 if pos.len() < 2 {
@@ -1762,59 +1807,12 @@ impl<'a> Interpreter<'a> {
                         pos.len()
                     ));
                 }
-                let mut acc = if name == "min" {
-                    f64::INFINITY
-                } else {
-                    f64::NEG_INFINITY
-                };
+                let mut numbers = Vec::with_capacity(pos.len());
                 for v in &pos {
-                    let x = v.as_num(&ctx)?;
-                    acc = if name == "min" {
-                        acc.min(x)
-                    } else {
-                        acc.max(x)
-                    };
+                    numbers.push(v.as_num(&ctx)?);
                 }
-                return finite_result(acc, &ctx);
-            }
-            "clamp" => {
-                let x = get_num(0, "x", None)?;
-                let lo = get_num(1, "lo", None)?;
-                let hi = get_num(2, "hi", None)?;
-                if lo > hi {
-                    return Err(format!(
-                        "{ctx}: lo ({lo}) must not be greater than hi ({hi})"
-                    ));
-                }
-                // max/min rather than f64::clamp, which panics on a NaN bound.
-                return finite_result(x.max(lo).min(hi), &ctx);
-            }
-            "lerp" => {
-                let a = get_num(0, "a", None)?;
-                let b = get_num(1, "b", None)?;
-                let t = get_num(2, "t", None)?;
-                return finite_result(a + (b - a) * t, &ctx);
-            }
-            "smoothstep" => {
-                let e0 = get_num_any(0, &["edge0", "e0"], None)?;
-                let e1 = get_num_any(1, &["edge1", "e1"], None)?;
-                let x = get_num(2, "x", None)?;
-                if (e1 - e0).abs() <= 1e-15 {
-                    return Err(format!("{ctx}: edge0 and edge1 must differ"));
-                }
-                let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-                return finite_result(t * t * (3.0 - 2.0 * t), &ctx);
-            }
-            "sign" => {
-                let x = get_num(0, "x", None)?;
-                return Ok(Val::Num(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }));
-            }
-            "exp" => return finite_result(get_num(0, "x", None)?.exp(), &ctx),
-            "log" => return finite_result(get_num(0, "x", None)?.ln(), &ctx),
-            "hypot" => {
-                let a = get_num_any(0, &["a", "x"], None)?;
-                let b = get_num_any(1, &["b", "y"], None)?;
-                return finite_result(a.hypot(b), &ctx);
+                let result = numbers.into_iter().reduce(if name == "min" { f64::min } else { f64::max });
+                return finite_result(result.unwrap_or_default(), &ctx);
             }
             "linspace" => {
                 let start = get_num_any(0, &["start", "a"], None)?;
@@ -1833,16 +1831,14 @@ impl<'a> Interpreter<'a> {
                         })
                         .collect::<Result<Vec<_>, String>>()?
                 };
-                return Ok(Val::List(items));
+                return Ok(Val::list(items));
             }
             "rev" => {
                 let v = kw.get_any(&["xs", "list"]).or(pos.first())
                     .ok_or_else(|| format!("{ctx}: missing list argument"))?;
                 match v {
                     Val::List(items) => {
-                        let mut out = items.clone();
-                        out.reverse();
-                        return Ok(Val::List(out));
+                        return Ok(Val::List(items.iter().rev().cloned().collect()));
                     }
                     Val::Str(s) => return Ok(Val::Str(s.chars().rev().collect())),
                     _ => return Err(format!("{ctx}: expected a list or string")),
@@ -1863,12 +1859,7 @@ impl<'a> Interpreter<'a> {
                         _ => return Err(format!("{ctx}: concat() expects list arguments")),
                     }
                 }
-                return Ok(Val::List(out));
-            }
-            "pow" => {
-                let base = get_num(0, "base", None)?;
-                let exp = get_num(1, "exp", None)?;
-                return finite_result(base.powf(exp), &ctx);
+                return Ok(Val::list(out));
             }
             "rand" => {
                 let i = rand_arg(get_num(0, "i", None)?, "i", &ctx)?;
@@ -1922,9 +1913,9 @@ impl<'a> Interpreter<'a> {
                     sel.as_ref(),
                 )
                 .map_err(|e| format!("{ctx}: {e}"))?;
-                return Ok(Val::List(
+                return Ok(Val::list(
                     pts.into_iter()
-                        .map(|p| Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)]))
+                        .map(|p| Val::list(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)]))
                         .collect(),
                 ));
             }
@@ -2093,7 +2084,7 @@ impl<'a> Interpreter<'a> {
                             areas.push(Val::Num(rep.area));
                             self.scene.push_section(part_name, rep);
                         }
-                        return Ok(Val::List(areas));
+                        return Ok(Val::list(areas));
                     }
                     _ => {
                         let z = get_num(1, "z", Some(0.0))?;
@@ -2105,7 +2096,7 @@ impl<'a> Interpreter<'a> {
                 }
             }
             "range" => {
-                return Ok(Val::List(pipe_expr::expand_range(
+                return Ok(Val::list(pipe_expr::expand_range(
                     pos,
                     kw,
                     MAX_COMP_ITERS,
@@ -2606,9 +2597,9 @@ impl<'a> Interpreter<'a> {
                             Val::Str(c.to_string())
                         })
                         .collect();
-                    rows.push(Val::List(cells));
+                    rows.push(Val::list(cells));
                 }
-                return Ok(Val::List(rows));
+                return Ok(Val::list(rows));
             }
             "load_json" => {
                 let path = kw
@@ -3733,7 +3724,7 @@ impl<'a> Interpreter<'a> {
         &mut self,
         name: &str,
         pos: &[Val],
-        kw: &HashMap<String, Val>,
+        kw: &KwArgs,
         arg_names: ArgNames<'_>,
         ctx: &str,
     ) -> Result<Val, String> {
@@ -3904,7 +3895,7 @@ impl<'a> Interpreter<'a> {
                             let rep = sculta_core::spatial::section_z(&m, z);
                             vals.push(Val::Num(extract(&rep)));
                         }
-                        Ok(Val::List(vals))
+                        Ok(Val::list(vals))
                     }
                     _ => {
                         let z = get_num(1, "z", Some(0.0))?;
@@ -3933,7 +3924,7 @@ impl<'a> Interpreter<'a> {
         &mut self,
         name: &str,
         pos: &[Val],
-        kw: &HashMap<String, Val>,
+        kw: &KwArgs,
         ctx: &str,
     ) -> Result<Val, String> {
         let get_num = |idx: usize, key: &str, def: Option<f64>| -> Result<f64, String> {
@@ -4030,7 +4021,7 @@ impl<'a> Interpreter<'a> {
         &mut self,
         name: &str,
         pos: Vec<Val>,
-        mut kw: HashMap<String, Val>,
+        mut kw: KwArgs,
         line: usize,
         ctx: &str,
     ) -> Result<Val, String> {
@@ -4055,7 +4046,7 @@ impl<'a> Interpreter<'a> {
         input: Val,
         op_name: &str,
         pos: Vec<Val>,
-        kw: HashMap<String, Val>,
+        kw: KwArgs,
         line: usize,
     ) -> Result<Val, String> {
         let ctx = format!("line {line}: | {op_name}()");
@@ -4218,7 +4209,7 @@ impl<'a> Interpreter<'a> {
         mesh: Arc<PolyMesh>,
         op_name: &str,
         pos: Vec<Val>,
-        kw: HashMap<String, Val>,
+        kw: KwArgs,
         line: usize,
     ) -> Result<PolyMesh, String> {
         let (mut out, certs, _) = self.apply_pipe_op_certified(
@@ -4249,7 +4240,7 @@ impl<'a> Interpreter<'a> {
         known_checks: CachedChecks,
         op_name: &str,
         pos: Vec<Val>,
-        kw: HashMap<String, Val>,
+        kw: KwArgs,
         line: usize,
         lhs_ident: Option<&str>,
         args: &[Arg],
@@ -4373,7 +4364,7 @@ impl<'a> Interpreter<'a> {
         checks: CachedChecks,
         op_name: &str,
         pos: &[Val],
-        kw: &HashMap<String, Val>,
+        kw: &KwArgs,
     ) -> Option<OpKey> {
         let cacheable = is_boolean_op(op_name)
             || is_smooth_boolean_op(op_name)
@@ -4398,11 +4389,11 @@ impl<'a> Interpreter<'a> {
         }
         key.mesh(mesh);
         pos.iter().for_each(|v| v.hash_content(&mut key));
-        let mut names: Vec<&String> = kw.keys().collect();
-        names.sort_unstable();
-        for name in names {
+        let mut named: Vec<_> = kw.0.iter().collect();
+        named.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (name, val) in named {
             key.text(name);
-            kw[name].hash_content(&mut key);
+            val.hash_content(&mut key);
         }
         self.scene.op_key(key)
     }
@@ -4413,7 +4404,7 @@ impl<'a> Interpreter<'a> {
         known_certs: Option<(bool, bool)>,
         op_name: &str,
         pos: Vec<Val>,
-        kw: HashMap<String, Val>,
+        kw: KwArgs,
         line: usize,
     ) -> Result<(PolyMesh, (bool, bool)), String> {
         let ctx = format!("line {line}: | {op_name}()");
@@ -4547,7 +4538,7 @@ impl<'a> Interpreter<'a> {
         mut mesh: PolyMesh,
         op_name: &str,
         pos: Vec<Val>,
-        kw: HashMap<String, Val>,
+        kw: KwArgs,
         line: usize,
     ) -> Result<PolyMesh, String> {
         let ctx = format!("line {line}: | {op_name}()");
@@ -4971,7 +4962,7 @@ impl<'a> Interpreter<'a> {
                 if (pos.len() == 1 || (pos.is_empty() && kw.contains_key("name")))
                     && kw
                         .keys()
-                        .all(|k| matches!(k.as_str(), "name" | "faces" | "tag"))
+                        .all(|k| matches!(k, "name" | "faces" | "tag"))
                 {
                     self.name_only_mats
                         .entry(mat.name.clone())
@@ -5345,54 +5336,21 @@ impl<'a> Interpreter<'a> {
             }
             "unwrap" | "uv" => {
                 if let Some(fn_val) = kw.get("fn") {
-                    let lam = self.resolve_callable(fn_val, &ctx)?;
                     let sel = kw
                         .get_any(&["faces", "tag"])
                         .map(|v| v.as_str(&ctx))
                         .transpose()?
                         .map(|s| FaceSelector::parse_simple(s).map_err(|e| format!("{ctx}: {e}")))
                         .transpose()?;
-                    let (flat_n, offs) = mesh.compute_corner_normals_flat();
-                    let selected: Option<Vec<bool>> = sel.as_ref().map(|s| {
-                        let idxs = s.select(&mesh);
-                        let mut mask = vec![false; mesh.faces.len()];
-                        for fi in idxs {
-                            if fi < mask.len() {
-                                mask[fi] = true;
-                            }
+                    let uvs = self.eval_corners(fn_val, &mesh, sel.as_ref(), &ctx, line, |val| {
+                        let (u, v) = val.as_vec2(&ctx)?;
+                        if !u.is_finite() || !v.is_finite() {
+                            return Err(format!("{ctx}: fn= returned non-finite UV ({u}, {v})"));
                         }
-                        mask
-                    });
-                    let mut eval_count = 0usize;
-                    for fi in 0..mesh.faces.len() {
-                        if let Some(ref mask) = selected {
-                            if !mask[fi] {
-                                continue;
-                            }
-                        }
-                        let n_verts = mesh.faces[fi].verts.len();
-                        let face_n = mesh.face_normal(fi);
-                        let mut uvs = Vec::with_capacity(n_verts);
-                        for ci in 0..n_verts {
-                            eval_count += 1;
-                            if eval_count > MAX_LAMBDA_EVALS {
-                                return Err(format!(
-                                    "{ctx}: fn= corner evaluation count exceeds limit ({MAX_LAMBDA_EVALS})"
-                                ));
-                            }
-                            let vi = mesh.faces[fi].verts[ci];
-                            let p = mesh.verts[vi];
-                            let n = flat_n.get(offs[fi] + ci).copied().unwrap_or(face_n);
-                            let p_val = Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)]);
-                            let n_val = Val::List(vec![Val::Num(n.x), Val::Num(n.y), Val::Num(n.z)]);
-                            let res = self.call_function(&lam, [p_val, n_val], line)?;
-                            let (u, v) = res.as_vec2(&ctx)?;
-                            if !u.is_finite() || !v.is_finite() {
-                                return Err(format!("{ctx}: fn= returned non-finite UV ({u}, {v})"));
-                            }
-                            uvs.push([u as f32, v as f32]);
-                        }
-                        mesh.faces[fi].uvs = uvs;
+                        Ok([u as f32, v as f32])
+                    })?;
+                    for (face, uvs) in uvs {
+                        mesh.faces[face].uvs = uvs;
                     }
                     return Ok(mesh);
                 }
@@ -5467,7 +5425,6 @@ impl<'a> Interpreter<'a> {
             }
             "vcolor" | "bake_color" => {
                 if let Some(fn_val) = kw.get("fn") {
-                    let lam = self.resolve_callable(fn_val, &ctx)?;
                     let sel = kw
                         .get_any(&["faces", "tag"])
                         .map(|v| v.as_str(&ctx))
@@ -5479,58 +5436,19 @@ impl<'a> Interpreter<'a> {
                         .map(|v| v.as_bool(&ctx))
                         .transpose()?
                         .unwrap_or(false);
-                    let (flat_n, offs) = mesh.compute_corner_normals_flat();
-                    let selected: Option<Vec<bool>> = sel.as_ref().map(|s| {
-                        let idxs = s.select(&mesh);
-                        let mut mask = vec![false; mesh.faces.len()];
-                        for fi in idxs {
-                            if fi < mask.len() {
-                                mask[fi] = true;
-                            }
-                        }
-                        mask
-                    });
-                    let mut eval_count = 0usize;
-                    for fi in 0..mesh.faces.len() {
-                        if let Some(ref mask) = selected {
-                            if !mask[fi] {
-                                continue;
-                            }
-                        }
-                        let n_verts = mesh.faces[fi].verts.len();
-                        let face_n = mesh.face_normal(fi);
-                        let existing = mesh.faces[fi].colors.clone();
-                        let mut cols = Vec::with_capacity(n_verts);
-                        for ci in 0..n_verts {
-                            eval_count += 1;
-                            if eval_count > MAX_LAMBDA_EVALS {
-                                return Err(format!(
-                                    "{ctx}: fn= corner evaluation count exceeds limit ({MAX_LAMBDA_EVALS})"
-                                ));
-                            }
-                            let vi = mesh.faces[fi].verts[ci];
-                            let p = mesh.verts[vi];
-                            let n = flat_n.get(offs[fi] + ci).copied().unwrap_or(face_n);
-                            let p_val = Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)]);
-                            let n_val = Val::List(vec![Val::Num(n.x), Val::Num(n.y), Val::Num(n.z)]);
-                            let res = self.call_function(&lam, [p_val, n_val], line)?;
-                            let mut c = res.as_rgba(&ctx)?;
-                            for ch in &mut c {
-                                *ch = ch.clamp(0.0, 1.0);
-                            }
-                            if multiply {
-                                if let Some(&prev) = existing.get(ci) {
-                                    c = [
-                                        c[0] * prev[0],
-                                        c[1] * prev[1],
-                                        c[2] * prev[2],
-                                        c[3] * prev[3],
-                                    ];
+                    let colors = self.eval_corners(fn_val, &mesh, sel.as_ref(), &ctx, line, |val| {
+                        Ok(val.as_rgba(&ctx)?.map(|channel| channel.clamp(0.0, 1.0)))
+                    })?;
+                    for (face, mut colors) in colors {
+                        let face = &mut mesh.faces[face];
+                        if multiply {
+                            for (color, old) in colors.iter_mut().zip(&face.colors) {
+                                for (channel, old) in color.iter_mut().zip(old) {
+                                    *channel *= old;
                                 }
                             }
-                            cols.push(c);
                         }
-                        mesh.faces[fi].colors = cols;
+                        face.colors = colors;
                     }
                     return Ok(mesh);
                 }
@@ -5846,7 +5764,7 @@ fn parse_dir_vec(v: &Val, ctx: &str) -> Result<Vec3, String> {
 
 fn parse_decal_anchor_val(
     pos: &[Val],
-    kw: &HashMap<String, Val>,
+    kw: &KwArgs,
     target_mesh: Option<&PolyMesh>,
     ctx: &str,
 ) -> Result<sculta_core::DecalAnchor, String> {
@@ -6027,14 +5945,14 @@ fn json_to_val(v: &serde_json::Value, ctx: &str) -> Result<Val, String> {
             for item in arr {
                 out.push(json_to_val(item, ctx)?);
             }
-            Ok(Val::List(out))
+            Ok(Val::list(out))
         }
         serde_json::Value::Object(map) => {
             let mut out = Vec::with_capacity(map.len());
             for (k, val) in map {
-                out.push(Val::List(vec![Val::Str(k.clone()), json_to_val(val, ctx)?]));
+                out.push(Val::list(vec![Val::Str(k.clone()), json_to_val(val, ctx)?]));
             }
-            Ok(Val::List(out))
+            Ok(Val::list(out))
         }
     }
 }

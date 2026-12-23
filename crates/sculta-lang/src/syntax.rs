@@ -1,7 +1,8 @@
 //! From text to statements, and from a syntax error to a message that says what to fix.
 
-use crate::ast::{Arg, Call, Expr, Stmt, StmtKind, Targets};
+use crate::ast::{Arg, Arith, Call, Expr, Power, Sign, Stmt, StmtKind, Targets};
 use crate::lexer::{starts_loop, tokenize, ArithOp, Lexeme, Name, Names, Pos, Token};
+use crate::math::NumberFn;
 use crate::pipe_expr;
 use crate::pipeline::{is_builtin_name, Val, MAX_PARSE_DEPTH};
 use lalrpop_util::ParseError;
@@ -12,7 +13,7 @@ mod grammar {
     include!(concat!(env!("OUT_DIR"), "/grammar.rs"));
 }
 
-type Error = ParseError<Pos, Token, String>;
+type Error = ParseError<u32, Token, String>;
 
 /// Parse a script. The error is one of the text itself, such as an unterminated string. A
 /// statement that does not follow the grammar becomes [`StmtKind::Invalid`] and ends the list,
@@ -51,8 +52,8 @@ fn parse_stmt(parser: &grammar::StmtParser, toks: &[Lexeme], end: usize) -> Resu
     if let Some(deep) = toks[..end].iter().find(|l| l.pos.level > MAX_PARSE_DEPTH) {
         return Err(depth_error(deep.pos.line as usize));
     }
-    let input = toks[..end].iter().map(|l| Ok((l.pos, l.token.clone(), l.pos)));
-    parser.parse(input).map_err(|err| describe_error(err, toks, end))
+    let input = toks[..end].iter().zip(0..).map(|(l, i)| Ok((i, l.token.clone(), i)));
+    parser.parse(toks, input).map_err(|err| describe_error(err, toks, end))
 }
 
 pub(crate) fn depth_error(line: usize) -> String {
@@ -68,9 +69,7 @@ pub(crate) fn depth_error(line: usize) -> String {
 fn describe_error(err: Error, toks: &[Lexeme], end: usize) -> String {
     let (at, expected) = match err {
         ParseError::User { error } => return error,
-        ParseError::UnrecognizedToken { token: (pos, ..), expected } => {
-            ((pos.index - toks[0].pos.index) as usize, expected)
-        }
+        ParseError::UnrecognizedToken { token: (at, ..), expected } => (at as usize, expected),
         ParseError::UnrecognizedEof { expected, .. } => (end, expected),
         ParseError::InvalidToken { .. } | ParseError::ExtraToken { .. } => (end, Vec::new()),
     };
@@ -328,22 +327,26 @@ fn check_def(toks: &[Lexeme], end: usize) -> Result<(), String> {
 
 // Actions of the grammar.
 
+fn pos(toks: &[Lexeme], at: u32) -> Pos {
+    toks.get(at as usize).map_or_else(Pos::default, |l| l.pos)
+}
+
 fn prepend<T>(first: T, rest: Vec<T>) -> Vec<T> {
     std::iter::once(first).chain(rest).collect()
 }
 
 fn arith(first: Expr, rest: Vec<(ArithOp, u32, Expr)>) -> Expr {
-    Expr::Arith { first: Box::new(first), rest }
+    Expr::Arith(Box::new(Arith { first, rest }))
 }
 
 fn power(base: Expr, line: u32, exponent: Expr) -> Expr {
-    Expr::Power { line, sides: Box::new([base, exponent]) }
+    Expr::Power(Box::new(Power { line, sides: [base, exponent] }))
 }
 
 fn sign(op: ArithOp, line: u32, value: Expr) -> Expr {
     match value {
         Expr::Literal(Val::Num(n)) if op == ArithOp::Sub => Expr::Literal(Val::Num(-n)),
-        value => Expr::Sign { negative: op == ArithOp::Sub, line, value: Box::new(value) },
+        value => Expr::Sign(Box::new(Sign { negative: op == ArithOp::Sub, line, value })),
     }
 }
 
@@ -376,5 +379,7 @@ fn call(name: Name, args: Vec<Arg>, at: Pos) -> Result<Call, Error> {
             return Err(ParseError::User { error });
         }
     }
-    Ok(Call { name, args, at })
+    let plain = args.iter().all(|arg| arg.key.is_none());
+    let math = NumberFn::of(&name.text).filter(|f| plain && f.takes(args.len()));
+    Ok(Call { name, args, at, math })
 }

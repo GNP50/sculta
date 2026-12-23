@@ -1,6 +1,7 @@
 //! Syntax tree of a Sculta-Pipe script: what the evaluator runs and the scheduler reads.
 
 use crate::lexer::{ArithOp, CmpOp, Name, Pos};
+use crate::math::NumberFn;
 use crate::pipeline::Val;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -15,10 +16,16 @@ pub(crate) struct Stmt {
 pub(crate) enum StmtKind {
     Assign { target: Name, value: Expr },
     Def { name: Name, function: Arc<Function> },
-    Assert { check: Expr, message: Option<Expr> },
+    Assert(Box<Assert>),
     Expr(Expr),
     /// Does not follow the grammar. It fails when the script gets here.
     Invalid(String),
+}
+
+#[derive(Debug)]
+pub(crate) struct Assert {
+    pub(crate) check: Expr,
+    pub(crate) message: Option<Expr>,
 }
 
 /// A `def` macro or a lambda.
@@ -40,7 +47,7 @@ pub(crate) struct Param {
 pub(crate) enum Expr {
     Literal(Val),
     Name { name: Name, line: u32 },
-    Call(Call),
+    Call(Box<Call>),
     /// An expression in parentheses, which is never just a name to the call around it.
     Paren(Box<Expr>),
     Tuple(Vec<Expr>),
@@ -49,11 +56,11 @@ pub(crate) enum Expr {
     Lambda(Arc<Function>),
     Index(Box<Index>),
     /// `-x` or `+x`.
-    Sign { negative: bool, line: u32, value: Box<Expr> },
-    Power { line: u32, sides: Box<[Expr; 2]> },
+    Sign(Box<Sign>),
+    Power(Box<Power>),
     /// Operators of one precedence, from the left.
-    Arith { first: Box<Expr>, rest: Vec<(ArithOp, u32, Expr)> },
-    Piped { head: Box<Expr>, ops: Vec<Call> },
+    Arith(Box<Arith>),
+    Piped(Box<Piped>),
     Compare(Box<Compare>),
     Not(Box<Expr>),
     And(Vec<Expr>),
@@ -63,10 +70,37 @@ pub(crate) enum Expr {
 }
 
 #[derive(Debug)]
+pub(crate) struct Sign {
+    pub(crate) negative: bool,
+    pub(crate) line: u32,
+    pub(crate) value: Expr,
+}
+
+#[derive(Debug)]
+pub(crate) struct Power {
+    pub(crate) line: u32,
+    pub(crate) sides: [Expr; 2],
+}
+
+#[derive(Debug)]
+pub(crate) struct Arith {
+    pub(crate) first: Expr,
+    pub(crate) rest: Vec<(ArithOp, u32, Expr)>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Piped {
+    pub(crate) head: Expr,
+    pub(crate) ops: Vec<Call>,
+}
+
+#[derive(Debug)]
 pub(crate) struct Call {
     pub(crate) name: Name,
     pub(crate) args: Vec<Arg>,
     pub(crate) at: Pos,
+    /// Set when this is a function of plain numbers called without keywords.
+    pub(crate) math: Option<NumberFn>,
 }
 
 #[derive(Debug)]
@@ -144,7 +178,8 @@ impl Expr {
         match self {
             Expr::Literal(_) | Expr::Name { .. } => {}
             Expr::Call(call) => call.args.iter().for_each(|arg| visit(&arg.value)),
-            Expr::Paren(value) | Expr::Not(value) | Expr::Sign { value, .. } => visit(value),
+            Expr::Paren(value) | Expr::Not(value) => visit(value),
+            Expr::Sign(sign) => visit(&sign.value),
             Expr::Tuple(items) | Expr::List(items) | Expr::And(items) | Expr::Or(items) => {
                 items.iter().for_each(visit);
             }
@@ -160,14 +195,14 @@ impl Expr {
                     std::iter::once(&step.at).chain(slice).flatten().for_each(&mut *visit);
                 }
             }
-            Expr::Power { sides, .. } => sides.iter().for_each(visit),
-            Expr::Arith { first, rest } => {
-                visit(first);
-                rest.iter().for_each(|(_, _, value)| visit(value));
+            Expr::Power(power) => power.sides.iter().for_each(visit),
+            Expr::Arith(arith) => {
+                visit(&arith.first);
+                arith.rest.iter().for_each(|(_, _, value)| visit(value));
             }
-            Expr::Piped { head, ops } => {
-                visit(head);
-                ops.iter().flat_map(|op| &op.args).for_each(|arg| visit(&arg.value));
+            Expr::Piped(pipe) => {
+                visit(&pipe.head);
+                pipe.ops.iter().flat_map(|op| &op.args).for_each(|arg| visit(&arg.value));
             }
             Expr::Compare(cmp) => cmp.sides.iter().for_each(visit),
             Expr::Choice(parts) => parts.iter().for_each(visit),
@@ -195,23 +230,23 @@ impl Expr {
                 index.base.write_label(out);
                 index.steps.iter().for_each(|_| out.push(format_args!("[...]")));
             }
-            Expr::Sign { negative, value, .. } => {
-                out.push(format_args!("{}", if *negative { '-' } else { '+' }));
-                value.write_label(out);
+            Expr::Sign(sign) => {
+                out.push(format_args!("{}", if sign.negative { '-' } else { '+' }));
+                sign.value.write_label(out);
             }
-            Expr::Power { sides, .. } => sides.iter().for_each(|e| e.write_label(out)),
-            Expr::Arith { first, rest } => {
-                first.write_label(out);
-                for (op, _, value) in rest {
+            Expr::Power(power) => power.sides.iter().for_each(|e| e.write_label(out)),
+            Expr::Arith(arith) => {
+                arith.first.write_label(out);
+                for (op, _, value) in &arith.rest {
                     if !matches!(op, ArithOp::FloorDiv | ArithOp::Rem) {
                         out.push(format_args!("{}", op.symbol()));
                     }
                     value.write_label(out);
                 }
             }
-            Expr::Piped { head, ops } => {
-                head.write_label(out);
-                for op in ops {
+            Expr::Piped(pipe) => {
+                pipe.head.write_label(out);
+                for op in &pipe.ops {
                     out.push(format_args!(" | {}(...)", op.name.text));
                 }
             }

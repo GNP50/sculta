@@ -27,6 +27,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use thiserror::Error;
 
+mod branch;
+#[doc(hidden)]
+pub use branch::{BranchEffects, OpIds, PartEntry, Renumber};
+
 /// What to do about overlapping shells. Only `mirror`, `array` and `radial` take `union=`.
 const OVERLAP_HINT: &str =
     "Split the shells into separate parts or use union=true with mirror, array or radial.";
@@ -2686,13 +2690,17 @@ impl Scene {
     }
 
     fn insert_part(&mut self, name: String, entry: CachedPart) {
+        self.insert_entry(name, Arc::new(entry));
+    }
+
+    fn insert_entry(&mut self, name: String, entry: Arc<CachedPart>) {
         if self.parts.contains_key(&name) {
             self.part_order.retain(|part| part != &name);
         }
         self.part_order.push(name.clone());
         self.meta.scalars.remove(&name);
         self.meta.consumed_operands.remove(&name);
-        self.parts.insert(name, Arc::new(entry));
+        self.parts.insert(name, entry);
         self.revision += 1;
     }
 

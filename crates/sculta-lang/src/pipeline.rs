@@ -17,6 +17,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::f64::consts::PI;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod branches;
+
 #[derive(Default)]
 struct ArgNames {
     pos: Vec<Option<String>>,
@@ -38,7 +41,7 @@ impl NamedArgs for HashMap<String, Val> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Tok {
+pub(crate) enum Tok {
     Ident(String),
     Num(f64),
     Str(String),
@@ -1552,6 +1555,9 @@ struct Parser<'a> {
     invariant_err: Option<crate::LangError>,
     /// First name-only assignment for each material in this evaluation.
     name_only_mats: HashMap<String, NameOnlyMaterial>,
+    /// Statements to run side by side.
+    #[cfg(not(target_arch = "wasm32"))]
+    plan: crate::parallel::Plan,
 }
 
 #[inline]
@@ -2000,6 +2006,10 @@ impl<'a> Parser<'a> {
             }
             if matches!(self.peek(), Tok::Eof) {
                 break;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.run_planned_region() {
+                continue;
             }
             self.stmts += 1;
             let max_stmts = self.scene.max_statements;
@@ -8098,6 +8108,8 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         vars.insert(k.clone(), Val::Num(v));
     }
     let initial_dir = scene.script_dir().map(std::path::Path::to_path_buf);
+    #[cfg(not(target_arch = "wasm32"))]
+    let plan = branches::plan(&toks, scene);
     let mut p = Parser {
         toks,
         pos: 0,
@@ -8120,6 +8132,8 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         refined_reads: Vec::new(),
         invariant_err: None,
         name_only_mats: HashMap::new(),
+        #[cfg(not(target_arch = "wasm32"))]
+        plan,
     };
     p.run().map_err(|msg| {
         p.invariant_err

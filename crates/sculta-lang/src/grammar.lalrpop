@@ -1,0 +1,157 @@
+// Syntax of Sculta-Pipe over the evaluator's own tokens. `ast::Lexer` tells keywords from names
+// and marks the parenthesis that opens a lambda's parameters; everything else is LR(1).
+use crate::ast::{Call, Expr, Stmt, StmtKind, Token};
+
+grammar;
+
+extern {
+    type Location = usize;
+    type Error = ();
+
+    enum Token {
+        name => Token::Name(<String>),
+        num => Token::Num,
+        text => Token::Str,
+        "def" => Token::Def,
+        "assert" => Token::Assert,
+        "if" => Token::If,
+        "else" => Token::Else,
+        "for" => Token::For,
+        "in" => Token::In,
+        "and" => Token::And,
+        "or" => Token::Or,
+        "not" => Token::Not,
+        "lambda(" => Token::LambdaParen,
+        "(" => Token::LParen,
+        ")" => Token::RParen,
+        "[" => Token::LBracket,
+        "]" => Token::RBracket,
+        "," => Token::Comma,
+        ":" => Token::Colon,
+        "=" => Token::Eq,
+        "->" => Token::Arrow,
+        "|" => Token::Pipe,
+        "**" => Token::StarStar,
+        cmp => Token::Cmp,
+        sum => Token::Sum,
+        product => Token::Product,
+        nl => Token::Newline,
+    }
+}
+
+pub Program: Vec<Stmt> = {
+    () => Vec::new(),
+    <first:Stmt> <rest:(nl <Stmt>)*> => {
+        let mut all = vec![first];
+        all.extend(rest);
+        all
+    },
+};
+
+Stmt: Stmt = <start:@L> <kind:StmtKind> <end:@R> => Stmt { start, end, kind };
+
+StmtKind: StmtKind = {
+    <target:name> "=" <value:Expr> => StmtKind::Assign { target, value },
+    "def" <name:name> "(" <params:List<Param>> ")" "=" <body:Expr> => {
+        StmtKind::Def { name, defaults: params.into_iter().flatten().collect(), body }
+    },
+    "assert" <check:Expr> <message:("," <Expr>)?> => {
+        StmtKind::Other([check].into_iter().chain(message).collect())
+    },
+    Expr => StmtKind::Other(vec![<>]),
+};
+
+Param: Option<Expr> = name <("=" <Expr>)?>;
+
+List<T>: Vec<T> = {
+    <mut all:(<T> ",")*> <last:T?> => {
+        all.extend(last);
+        all
+    },
+};
+
+// A lambda's body stops at a top-level '|', so it repeats the levels above pipes without them.
+Expr: Expr = {
+    Ternary<Piped>,
+    LambdaParams "->" <body:Ternary<Sum>> => Expr::Lambda(Box::new(body)),
+};
+
+LambdaParams: () = {
+    name => (),
+    "lambda(" List<name> ")" => (),
+};
+
+Ternary<P>: Expr = {
+    <then:Or<P>> "if" <cond:Or<P>> "else" <other:Ternary<P>> => Expr::Choice(vec![then, cond, other]),
+    Or<P>,
+};
+
+Or<P>: Expr = {
+    <first:And<P>> <rest:("or" <And<P>>)+> => Expr::Choice([first].into_iter().chain(rest).collect()),
+    And<P>,
+};
+
+And<P>: Expr = {
+    <first:Not<P>> <rest:("and" <Not<P>>)+> => Expr::Choice([first].into_iter().chain(rest).collect()),
+    Not<P>,
+};
+
+Not<P>: Expr = {
+    "not" <Not<P>>,
+    <a:P> cmp <b:P> => Expr::Group(vec![a, b]),
+    P,
+};
+
+Piped: Expr = {
+    <head:Sum> <ops:("|" <Call>)+> => Expr::Piped { head: Box::new(head), ops },
+    Sum,
+};
+
+Sum: Expr = {
+    <first:Product> <rest:(sum <Product>)+> => Expr::Group([first].into_iter().chain(rest).collect()),
+    Product,
+};
+
+Product: Expr = {
+    <first:Unary> <rest:(product <Unary>)+> => Expr::Group([first].into_iter().chain(rest).collect()),
+    Unary,
+};
+
+Unary: Expr = {
+    sum <Unary>,
+    <a:Postfix> "**" <b:Unary> => Expr::Group(vec![a, b]),
+    Postfix,
+};
+
+Postfix: Expr = {
+    <base:Postfix> "[" <index:Expr?> <rest:(":" <Expr?>)*> "]" => {
+        let mut parts = vec![base];
+        parts.extend(index);
+        parts.extend(rest.into_iter().flatten());
+        Expr::Group(parts)
+    },
+    Atom,
+};
+
+Atom: Expr = {
+    num => Expr::Literal,
+    text => Expr::Literal,
+    name => Expr::Name(<>),
+    Call => Expr::Call(<>),
+    "(" <List<Expr>> ")" => Expr::Group(<>),
+    "[" <List<Expr>> "]" => Expr::Group(<>),
+    "[" <body:Expr> <iters:Clause+> "]" => {
+        Expr::Comprehension([body].into_iter().chain(iters).collect())
+    },
+};
+
+Clause: Expr = "for" Targets "in" <Expr>;
+
+Targets: () = {
+    name ("," name)* => (),
+    "(" List<name> ")" => (),
+};
+
+Call: Call = <name:name> "(" <args:List<Arg>> ")" => Call { name, args };
+
+Arg: Expr = (name "=")? <Expr>;

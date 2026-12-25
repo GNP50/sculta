@@ -184,3 +184,16 @@ fn issue_902_repair_verifies_hints_without_filesystem_imports() {
     );
     assert!(s.allow_fs_import);
 }
+
+#[test]
+fn unclosed_brackets_in_an_untaken_branch_are_errors() {
+    for src in [
+        "v = 1 if true else [1, 2",
+        "v = 1 if true else len([1, 2]",
+        "def f(x) = x if x > 0 else [x\nv = f(1)",
+    ] {
+        let mut scene = Scene::new();
+        let error = eval_script(&mut scene, Dialect::Pipe, src).unwrap_err();
+        assert!(error.contains("line 1: "), "{src}: {error}");
+    }
+}

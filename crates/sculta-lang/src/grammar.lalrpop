@@ -1,0 +1,177 @@
+// Syntax of one Sculta-Pipe statement. `lexer::classify` tells keywords from names and marks the
+// parenthesis that opens a lambda's parameters; everything else is LR(1).
+use crate::ast::*;
+use crate::lexer::{ArithOp, CmpOp, Lexeme, Name, Token};
+use crate::pipeline::Val;
+use crate::syntax;
+use std::sync::Arc;
+
+// `toks` are the tokens of the statement, and a location is a position in them.
+grammar<'t>(toks: &'t [Lexeme]);
+
+extern {
+    type Location = u32;
+    type Error = String;
+
+    enum &'t Token {
+        name => Token::Name(<&'t Name>),
+        num => Token::Num(<&'t f64>),
+        text => Token::Str(<&'t Arc<str>>),
+        "def" => Token::Def,
+        "assert" => Token::Assert,
+        "if" => Token::If,
+        "else" => Token::Else,
+        "for" => Token::For,
+        "in" => Token::In,
+        "and" => Token::And,
+        "or" => Token::Or,
+        "not" => Token::Not,
+        "lambda(" => Token::LambdaParen,
+        "(" => Token::LParen,
+        ")" => Token::RParen,
+        "[" => Token::LBracket,
+        "]" => Token::RBracket,
+        "," => Token::Comma,
+        ":" => Token::Colon,
+        "=" => Token::Eq,
+        "->" => Token::Arrow,
+        "|" => Token::Pipe,
+        "**" => Token::StarStar,
+        cmp => Token::Cmp(<&'t CmpOp>),
+        sum => Token::Sum(<&'t ArithOp>),
+        product => Token::Product(<&'t ArithOp>),
+    }
+}
+
+pub Stmt: Stmt = <at:@L> <kind:StmtKind> => Stmt { line: syntax::pos(toks, at).line as usize, kind };
+
+StmtKind: StmtKind = {
+    <target:name> "=" <value:Expr> => StmtKind::Assign { target: target.clone(), value },
+    "def" <name:name> "(" <params:List<Param>> ")" "=" <at:@L> <body:Expr> => {
+        StmtKind::Def { name: name.clone(), function: Arc::new(Function { params, body, level: syntax::pos(toks, at).level }) }
+    },
+    "assert" <check:Expr> <message:("," <Expr>)?> => StmtKind::Assert(Box::new(Assert { <> })),
+    Expr => StmtKind::Expr(<>),
+};
+
+Param: Param = <name:name> <default:("=" <Expr>)?> => Param { name: name.clone(), default };
+
+List<T>: Vec<T> = {
+    <mut all:(<T> ",")*> <last:T?> => {
+        all.extend(last);
+        all
+    },
+};
+
+// A lambda's body stops at a top-level '|', so it repeats the levels above pipes without them.
+Expr: Expr = {
+    Ternary<Piped>,
+    <params:LambdaParams> "->" <at:@L> <body:Ternary<Sum>> => {
+        let params = params.into_iter().map(|name| Param { name, default: None }).collect();
+        Expr::Lambda(Arc::new(Function { params, body, level: syntax::pos(toks, at).level }))
+    },
+};
+
+LambdaParams: Vec<Name> = {
+    name => vec![<>.clone()],
+    "lambda(" <names:List<name>> ")" => names.into_iter().cloned().collect(),
+};
+
+Ternary<P>: Expr = {
+    <then:Or<P>> "if" <cond:Or<P>> "else" <other:Ternary<P>> => Expr::Choice(Box::new([then, cond, other])),
+    Or<P>,
+};
+
+#[inline]
+Or<P>: Expr = {
+    <first:And<P>> <rest:("or" <And<P>>)+> => Expr::Or(syntax::prepend(first, rest)),
+    And<P>,
+};
+
+#[inline]
+And<P>: Expr = {
+    <first:Not<P>> <rest:("and" <Not<P>>)+> => Expr::And(syntax::prepend(first, rest)),
+    Not<P>,
+};
+
+Not<P>: Expr = {
+    "not" <Not<P>> => Expr::Not(Box::new(<>)),
+    <first:P> <rest:Comparison<P>+> => Expr::Compare(Box::new(Compare { first, rest })),
+    P,
+};
+
+Piped: Expr = {
+    <head:Sum> <ops:("|" <Call>)+> => Expr::Piped(Box::new(Piped { head, ops })),
+    Sum,
+};
+
+Comparison<T>: (CmpOp, u32, Expr) = <at:@L> <op:cmp> <value:T> => (*op, syntax::pos(toks, at).line, value);
+
+Operand<O, T>: (ArithOp, u32, Expr) = <at:@L> <op:O> <value:T> => (*op, syntax::pos(toks, at).line, value);
+
+Sum: Expr = {
+    <first:Product> <rest:Operand<sum, Product>+> => syntax::arith(first, rest),
+    Product,
+};
+
+Product: Expr = {
+    <first:Unary> <rest:Operand<product, Unary>+> => syntax::arith(first, rest),
+    Unary,
+};
+
+Unary: Expr = {
+    <at:@L> <op:sum> <value:Unary> => syntax::sign(*op, syntax::pos(toks, at).line, value),
+    <a:Postfix> <at:@L> "**" <b:Unary> => syntax::power(a, syntax::pos(toks, at).line, b),
+    Postfix,
+};
+
+#[inline]
+Postfix: Expr = {
+    <base:Atom> <steps:IndexStep+> => Expr::Index(Box::new(Index { base, steps })),
+    Atom,
+};
+
+IndexStep: IndexStep = {
+    <line:@L> "[" <at:Expr?> "]" => IndexStep { line: syntax::pos(toks, line).line, at, slice: None },
+    <line:@L> "[" <at:Expr?> ":" <stop:Expr?> <step:(":" <Expr?>)?> "]" => {
+        IndexStep { line: syntax::pos(toks, line).line, at, slice: Some(Box::new((stop, step.flatten()))) }
+    },
+};
+
+Atom: Expr = {
+    num => Expr::Literal(Val::Num(*<>)),
+    text => Expr::Literal(Val::Str(<>.to_string())),
+    <at:@L> <name:name> => syntax::name(name, syntax::pos(toks, at).line),
+    Call => Expr::Call(Box::new(<>)),
+    "(" ")" => Expr::Tuple(Vec::new()),
+    "(" <Expr> ")" => Expr::Paren(Box::new(<>)),
+    "(" <mut items:(<Expr> ",")+> <last:Expr?> ")" => {
+        items.extend(last);
+        Expr::Tuple(items)
+    },
+    "[" <List<Expr>> "]" => Expr::List(<>),
+    <at:@L> "[" <item:Expr> <clauses:Clause+> "]" => {
+        Expr::Comprehension(Box::new(Comprehension { line: syntax::pos(toks, at).line, item, clauses }))
+    },
+};
+
+Clause: Clause = "for" <targets:Targets> "in" <items:Or<Piped>> <filters:("if" <Or<Piped>>)*> => Clause { <> };
+
+Targets: Targets = {
+    <at:@L> <first:name> <rest:("," <name>)*> =>? {
+        let unpack = !rest.is_empty();
+        syntax::targets(syntax::prepend(first, rest), unpack, syntax::pos(toks, at))
+    },
+    <at:@L> "(" <name:name> ")" =>? syntax::targets(vec![name], false, syntax::pos(toks, at)),
+    <at:@L> "(" <mut names:(<name> ",")+> <last:name?> ")" =>? {
+        names.extend(last);
+        syntax::targets(names, true, syntax::pos(toks, at))
+    },
+};
+
+Call: Call = <at:@L> <name:name> "(" <args:List<Arg>> ")" =>? syntax::call(name, args, syntax::pos(toks, at));
+
+Arg: Arg = {
+    <at:@L> <key:name> "=" <value:Expr> => Arg { key: Some(key.clone()), line: syntax::pos(toks, at).line, value },
+    <at:@L> <value:Expr> => Arg { key: None, line: syntax::pos(toks, at).line, value },
+};

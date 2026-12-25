@@ -54,6 +54,11 @@ impl Names {
     pub(crate) fn text(&self, id: usize) -> &str {
         &self.all[id]
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn len(&self) -> usize {
+        self.all.len()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

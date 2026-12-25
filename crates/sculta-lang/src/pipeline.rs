@@ -20,6 +20,8 @@ use sculta_core::{PolyMesh, Scene};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod branches;
 mod eval;
 
 /// Arguments of a call as written, to name the parts in notes.
@@ -1400,6 +1402,12 @@ struct Interpreter<'a> {
     /// or macro just returned, avoiding redundant `geometry_fingerprint()` passes across
     /// `prim(...) | mat(...) | move(...)` pipelines.
     last_fresh_certs: Option<(bool, bool, bool)>,
+    /// Statements to run side by side.
+    #[cfg(not(target_arch = "wasm32"))]
+    plan: crate::parallel::Plan,
+    /// Microseconds an item of each list took the last time, by the address of its expression.
+    #[cfg(not(target_arch = "wasm32"))]
+    item_micros: HashMap<usize, f64>,
 }
 
 #[inline]
@@ -1761,6 +1769,10 @@ impl<'a> Interpreter<'a> {
             invariant_err: None,
             name_only_mats: HashMap::new(),
             last_fresh_certs: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            plan: crate::parallel::Plan::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            item_micros: HashMap::new(),
         }
     }
 
@@ -6799,6 +6811,8 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
     env.reset_vars(scene);
     let dir = scene.script_dir().map(std::path::Path::to_path_buf);
     let mut interpreter = Interpreter::new(scene, env, dir);
+    #[cfg(not(target_arch = "wasm32"))]
+    interpreter.plan(&stmts);
     interpreter.run(&stmts).map_err(|msg| {
         let typed = interpreter.invariant_err.take();
         typed.unwrap_or(crate::LangError::Message(msg))

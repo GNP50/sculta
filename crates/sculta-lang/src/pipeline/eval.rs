@@ -1,6 +1,8 @@
 //! Runs the syntax tree: statements, operators, comprehensions and calls of macros and lambdas.
 //! The functions and pipe operations themselves are in the parent module.
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::branches;
 use super::{
     apply_slice, attach_topic_usage_hint, check_allowed_kwargs, check_finite, collect_hull_points,
     collect_merge_meshes, comparison_detail, edit_distance, eval_comparison, is_bare_selector_kw,
@@ -41,6 +43,17 @@ fn put<T>(table: &mut Vec<Option<T>>, id: usize, value: Option<T>) -> Option<T> 
 impl Env {
     pub(super) fn new(names: Names) -> Self {
         Self { names: Arc::new(names), ..Self::default() }
+    }
+
+    /// The same names and macros without variables.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn without_vars(&self) -> Self {
+        Self {
+            names: Arc::clone(&self.names),
+            vars: vec![None; self.names.len()],
+            locals: self.locals.clone(),
+            macros: Arc::clone(&self.macros),
+        }
     }
 
     pub(super) fn var(&self, name: &Name) -> Option<&Val> {
@@ -119,6 +132,14 @@ impl Interpreter<'_> {
     pub(super) fn run_stmts(&mut self, stmts: &[Stmt]) -> Result<(), String> {
         let mut next = 0;
         while let Some(stmt) = stmts.get(next) {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let ran = self.run_planned_region(stmts, next);
+                if ran > 0 {
+                    next += ran;
+                    continue;
+                }
+            }
             self.stmts += 1;
             let max_stmts = self.scene.max_statements;
             if max_stmts > 0 && self.stmts > max_stmts {
@@ -403,7 +424,15 @@ impl Interpreter<'_> {
 
     fn eval_list(&mut self, items: &[Expr]) -> Result<Val, String> {
         let mut out = Vec::with_capacity(items.len());
-        for item in items {
+        #[cfg(not(target_arch = "wasm32"))]
+        if items.iter().any(|item| match item {
+            Expr::Call(call) => call.math.is_none(),
+            item => matches!(item, Expr::Piped(_)),
+        }) {
+            let exprs: Vec<&Expr> = items.iter().collect();
+            self.run_items(&exprs, items.len(), &ListItems(items), &mut out);
+        }
+        for item in &items[out.len()..] {
             out.push(self.eval(item)?);
         }
         Ok(Val::list(out))
@@ -630,9 +659,29 @@ impl Interpreter<'_> {
         };
         let names = &clause.targets.names;
         let count = items.len();
+        #[cfg(target_arch = "wasm32")]
+        let first = 0;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut first = 0;
+        // Outer loops have fewer, longer items.
+        #[cfg(not(target_arch = "wasm32"))]
+        if depth == 0 {
+            let mut lists = Vec::new();
+            let inner = comp.clauses[1..].iter().map(|clause| &clause.items);
+            let filters = comp.clauses.iter().flat_map(|clause| &clause.filters);
+            let exprs: Vec<&Expr> =
+                std::iter::once(&comp.item).chain(inner).chain(filters).collect();
+            let work = LoopItems { comp, items: &items, ctx: ctx() };
+            first = self.run_items(&exprs, count, &work, &mut lists);
+            for list in lists {
+                if let Val::List(list) = list {
+                    out.extend(list);
+                }
+            }
+        }
         let before: Vec<Option<Val>> = names.iter().map(|n| self.env.bind(n, None)).collect();
         let mut result = Ok(());
-        for (i, item) in items.into_iter().enumerate() {
+        for (i, item) in items.into_iter().enumerate().skip(first) {
             result = if clause.targets.unpack {
                 pipe_expr::unpack_comp_item(item, names.len(), i, count, &ctx()).map(|values| {
                     for (name, value) in names.iter().zip(values) {
@@ -950,14 +999,14 @@ impl Interpreter<'_> {
     }
 
     /// What `fn=` gives for each corner of the `faces` of `mesh`: `(face, values)` in order.
-    pub(super) fn eval_corners<T>(
+    pub(super) fn eval_corners<T: Send>(
         &mut self,
         function: &Val,
         mesh: &PolyMesh,
         faces: Option<&FaceSelector>,
         ctx: &str,
         line: usize,
-        convert: impl Fn(Val) -> Result<T, String>,
+        convert: impl Fn(Val) -> Result<T, String> + Sync,
     ) -> Result<Vec<(usize, Vec<T>)>, String> {
         let function = self.resolve_callable(function, ctx)?;
         let mut faces = match faces {
@@ -975,18 +1024,25 @@ impl Interpreter<'_> {
         }
         let (normals, starts) = mesh.compute_corner_normals_flat();
         let point = |p: Vec3| Val::Num3([p.x, p.y, p.z]);
-        let mut out = Vec::with_capacity(faces.len());
-        for f in faces {
-            let face_normal = mesh.face_normal(f);
-            let mut values = Vec::with_capacity(mesh.faces[f].verts.len());
-            for (corner, &v) in mesh.faces[f].verts.iter().enumerate() {
-                let normal = normals.get(starts[f] + corner).copied().unwrap_or(face_normal);
-                let args = [point(mesh.verts[v]), point(normal)];
-                values.push(convert(self.call_function(&function, args, line)?)?);
+        let run = |this: &mut Interpreter<'_>, faces: &[usize]| {
+            let mut out = Vec::with_capacity(faces.len());
+            for &f in faces {
+                let face_normal = mesh.face_normal(f);
+                let mut values = Vec::with_capacity(mesh.faces[f].verts.len());
+                for (corner, &v) in mesh.faces[f].verts.iter().enumerate() {
+                    let normal = normals.get(starts[f] + corner).copied().unwrap_or(face_normal);
+                    let args = [point(mesh.verts[v]), point(normal)];
+                    values.push(convert(this.call_function(&function, args, line)?)?);
+                }
+                out.push((f, values));
             }
-            out.push((f, values));
+            Ok(out)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(parts) = self.run_ranges(&function, faces.len(), |this, range| run(this, &faces[range])) {
+            return Ok(parts.into_iter().flatten().collect());
         }
-        Ok(out)
+        run(self, &faces)
     }
 
     /// Call a lambda, or a macro used as one, from an operation at `line`.
@@ -1008,6 +1064,50 @@ impl Interpreter<'_> {
             }
             this.eval(&function.body)
         })
+    }
+}
+
+/// Items of a list as written.
+#[cfg(not(target_arch = "wasm32"))]
+struct ListItems<'e>(&'e [Expr]);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl branches::ItemWork for ListItems<'_> {
+    fn bindings(&self, _: usize) -> Option<Vec<(Name, Val)>> {
+        Some(Vec::new())
+    }
+
+    fn eval(&self, interpreter: &mut Interpreter<'_>, i: usize) -> Result<Val, String> {
+        interpreter.eval(&self.0[i])
+    }
+}
+
+/// Rounds of the first loop of a comprehension. Each one gives the list of its items.
+#[cfg(not(target_arch = "wasm32"))]
+struct LoopItems<'e> {
+    comp: &'e Comprehension,
+    items: &'e [Val],
+    ctx: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl branches::ItemWork for LoopItems<'_> {
+    fn bindings(&self, i: usize) -> Option<Vec<(Name, Val)>> {
+        let targets = &self.comp.clauses[0].targets;
+        let item = self.items[i].clone();
+        let values = if targets.unpack {
+            let (want, count) = (targets.names.len(), self.items.len());
+            pipe_expr::unpack_comp_item(item, want, i, count, &self.ctx).ok()?
+        } else {
+            vec![item]
+        };
+        Some(targets.names.iter().cloned().zip(values).collect())
+    }
+
+    fn eval(&self, interpreter: &mut Interpreter<'_>, _: usize) -> Result<Val, String> {
+        let mut out = Vec::new();
+        interpreter.eval_round(self.comp, 0, &mut out)?;
+        Ok(Val::list(out))
     }
 }
 

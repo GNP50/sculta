@@ -99,6 +99,10 @@ Convert 3D/2D assets and `.sculta` scripts across 20 formats:
 
 - `sculta doctor [--json]`: offline environment self-check reporting CLI version/platform, bundled `wasm/sculta.wasm` status, optional `node`/`npm` versions, and `SCULTA_MCP_ROOT` validation (using the same root rules as `sculta-mcp`). Missing optional tools are informational; an invalid `SCULTA_MCP_ROOT` reports an error and exits `1`.
 
+## Threads
+
+Parts of a script that do not depend on each other are computed in parallel, on one thread per core. So are the items of a list or comprehension, and the corners of `uv(fn=...)` and `vcolor(fn=...)`. Results, warnings and errors are the same as in order. `SCULTA_THREADS=N` sets the number of threads for every native binary; `SCULTA_THREADS=1` runs the script and its booleans in order. `eval` handles a script in order when it uses in-memory assets, sets `chord_tol`, or for the part that follows an `include`.
+
 ## Exit codes
 
 | Code | Meaning |

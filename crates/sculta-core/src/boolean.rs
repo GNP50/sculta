@@ -2936,6 +2936,9 @@ pub(crate) mod csg_worker {
     }
 
     fn try_acquire() -> Option<&'static Pool> {
+        if crate::threads::limit() == 1 {
+            return None;
+        }
         let pool = get()?;
         pool.busy
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)

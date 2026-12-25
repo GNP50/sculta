@@ -10,6 +10,8 @@ mod ast;
 pub mod compact;
 mod lexer;
 mod math;
+#[cfg(not(target_arch = "wasm32"))]
+mod parallel;
 mod pipe_expr;
 pub mod pipeline;
 mod repair;

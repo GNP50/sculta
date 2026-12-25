@@ -1,4 +1,4 @@
-//! Syntax tree of a Sculta-Pipe script.
+//! Syntax tree of a Sculta-Pipe script: what the evaluator runs and the scheduler reads.
 
 use crate::lexer::{ArithOp, CmpOp, Name, Pos};
 use crate::math::NumberFn;
@@ -154,6 +154,16 @@ pub(crate) struct IndexStep {
 }
 
 impl Expr {
+    /// The expression inside any parentheses.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn unwrap_parens(&self) -> &Expr {
+        let mut expr = self;
+        while let Expr::Paren(inner) = expr {
+            expr = inner;
+        }
+        expr
+    }
+
     /// The text when this is exactly one name.
     pub(crate) fn as_name(&self) -> Option<&str> {
         match self {
@@ -161,6 +171,49 @@ impl Expr {
             Expr::Literal(Val::Bool(true)) => Some("true"),
             Expr::Literal(Val::Bool(false)) => Some("false"),
             _ => None,
+        }
+    }
+
+    /// Call `visit` on every expression directly inside this one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn for_each_child<'a>(&'a self, visit: &mut impl FnMut(&'a Expr)) {
+        match self {
+            Expr::Literal(_) | Expr::Name { .. } => {}
+            Expr::Call(call) => call.args.iter().for_each(|arg| visit(&arg.value)),
+            Expr::Paren(value) | Expr::Not(value) => visit(value),
+            Expr::Sign(sign) => visit(&sign.value),
+            Expr::Tuple(items) | Expr::List(items) | Expr::And(items) | Expr::Or(items) => {
+                items.iter().for_each(visit);
+            }
+            Expr::Comprehension(comp) => {
+                visit(&comp.item);
+                for clause in &comp.clauses {
+                    visit(&clause.items);
+                    clause.filters.iter().for_each(&mut *visit);
+                }
+            }
+            Expr::Lambda(function) => visit(&function.body),
+            Expr::Index(index) => {
+                visit(&index.base);
+                for step in &index.steps {
+                    let slice = step.slice.as_deref().into_iter().flat_map(|(stop, by)| [stop, by]);
+                    std::iter::once(&step.at).chain(slice).flatten().for_each(&mut *visit);
+                }
+            }
+            Expr::Power(power) => power.sides.iter().for_each(visit),
+            Expr::Arith(arith) => {
+                visit(&arith.first);
+                arith.rest.iter().for_each(|(_, _, value)| visit(value));
+            }
+            Expr::Piped(pipe) => {
+                visit(&pipe.head);
+                pipe.ops.iter().flat_map(|op| &op.args).for_each(|arg| visit(&arg.value));
+            }
+            Expr::Compare(cmp) => {
+                visit(&cmp.first);
+                cmp.rest.iter().for_each(|(_, _, value)| visit(value));
+            }
+            Expr::Choice(parts) => parts.iter().for_each(visit),
         }
     }
 

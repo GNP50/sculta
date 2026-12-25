@@ -1,0 +1,14 @@
+def screw(x,y,z)=cyl(3,3,at=(x,y,z+2.9))|add(cyl(1.5,12,at=(x,y,z-4)))|cut(cyl(1.4,2,segs=6,at=(x,y,z+4)))
+w=100
+d=60
+h=30
+housing=box(w,d,h)|bevel("vertical",4)|cut(box(w-8,d-8,h,at=(0,0,4)))|cut(cyl(8,99,axis=x))|cut(cyl(1.5,99),at=[(-44,-24,0),(44,-24,0),(-44,24,0),(44,24,0)])
+lid=box(w,d,3,at=(0,0,20))|bevel("vertical",4)|cut(cyl(1.5,99),at=[(-44,-24,0),(44,-24,0),(-44,24,0),(44,24,0)])|cut(cyl(1,99),at=[(4*i-38,4*j-14,0) for i in range(20) for j in range(8)])
+g1=gear(24,2,8)|cut(cyl(5,20))|cut(cyl(3,20),at=[(14*cos(60*i),14*sin(60*i),0) for i in range(6)])|move(-20,0,60)
+g2=gear(36,2,8)|cut(cyl(5,20))|cut(cyl(5,20),at=[(22*cos(45*i),22*sin(45*i),0) for i in range(8)])|move(50,0,60)
+shaft=cyl(5,140,axis=x)|cut(box(150,2,2,at=(0,0,5)))|move(0,80,0)
+knob=sphere(14,segs=64)|cut(cyl(2,40),at=[(14*cos(20*i),14*sin(20*i),0) for i in range(18)])|cut(cyl(5,40))|move(0,-90,0)
+s1=screw(-44,-24,40)
+s2=screw(44,-24,40)
+s3=screw(-44,24,40)
+s4=screw(44,24,40)

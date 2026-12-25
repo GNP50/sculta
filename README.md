@@ -1,6 +1,6 @@
 # Sculta
 
-**A compact pure-Rust headless 3D polyhedral modeling engine built for AI agents — native CLI, ~2.96 MB WASM, and 4-tool MCP server.**
+**A compact pure-Rust headless 3D polyhedral modeling engine built for AI agents — native CLI, ~<!--metric:wasm_mb-->3.07<!--/metric--> MB WASM, and 4-tool MCP server.**
 
 <p align="center">
   <img src="assets/readme_hero.png" alt="Sculta — Pure-Rust Rewrite of Headless Blender for AI Agents" width="100%" />
@@ -13,9 +13,9 @@ Sculta replaces headless Blender's 3D mesh modeling, boolean, and studio-preview
 | **Cold-Start Eval + GLB Export** | 1,306.8 ms | **15.3 ms** 8-model suite (`3.9 ms` batch flange) | **~77×–89× faster** |
 | **Completion Tokens (12-model avg)** | 294,661 total | **84,551 total** | **3.49× fewer** (up to **15.5×**) |
 | **Pass Rate (12 models / 9 labs)** | 79.1% (`bpy`) | **95.5% – 100%** | **+16.4 pp** |
-| **Binary / Install Footprint** | 953 MB | **~5.7–7.2 MB** native (**2.96 MB** `wasm-opt -Oz` WASM) | **~130×–320× smaller** |
+| **Binary / Install Footprint** | 953 MB | **~5.7–<!--metric:native_mb-->7.7<!--/metric--> MB** native (**<!--metric:wasm_mb-->3.07<!--/metric--> MB** `wasm-opt -Oz` WASM) | **~<!--metric:native_ratio-->123<!--/metric-->×–<!--metric:wasm_ratio-->310<!--/metric-->× smaller** |
 | **Peak Memory RSS** | 223 MB | **~6–14 MB** (`6.1 MB` macOS / `13.5 MB` Linux) | **~16×–36× less RAM** |
-| **MCP Tool Schema Budget** | — | **4 tools / 3,842 B** (~1,265 `o200k` tokens, Native = WASM) | Fused 1-turn `eval+out[]` |
+| **MCP Tool Schema Budget** | — | **4 tools / <!--metric:mcp_bytes-->3,942<!--/metric--> B** (~<!--metric:mcp_tokens-->1,265<!--/metric--> `o200k` tokens, Native = WASM) | Fused 1-turn `eval+out[]` |
 
 ---
 
@@ -106,7 +106,7 @@ Available engines include [Clipen](https://github.com/wrong-nebula/clipen) for 2
 
 ### MCP Server Setup (`sculta-mcp` / `npx -p sculta-3d sculta-mcp`)
 
-Add Sculta's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **3,842 B / ~1,265 `o200k` tokens** total, with fused `eval(out=[])`, batched `export(paths=[])`, named `view`, `inspect(part/lint)`, delta-first `observe()`, staleness `sync:`, and opt-in `--log` JSONL session journaling across native & WASM) to any MCP client:
+Add Sculta's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **<!--metric:mcp_bytes-->3,942<!--/metric--> B / ~<!--metric:mcp_tokens-->1,265<!--/metric--> `o200k` tokens** total, with fused `eval(out=[])`, batched `export(paths=[])`, named `view`, `inspect(part/lint)`, delta-first `observe()`, staleness `sync:`, and opt-in `--log` JSONL session journaling across native & WASM) to any MCP client:
 
 ```json
 {
@@ -234,7 +234,7 @@ Or download the archive yourself from [Releases](https://github.com/wrong-nebula
 
 ## Where Sculta Runs (Edge, Cloud, Agent VMs & Air-Gapped Sandboxes)
 
-Because `wasm/sculta.wasm` is a **2.96 MB zero-import WebAssembly module** (after `wasm-opt -Oz`; zero WASI, zero top-level `node:*` imports) and the static Linux releases are self-contained LTO `musl` binaries (no GPU, ~6–14 MB RAM), Sculta runs almost anywhere:
+Because `wasm/sculta.wasm` is a **<!--metric:wasm_mb-->3.07<!--/metric--> MB zero-import WebAssembly module** (after `wasm-opt -Oz`; zero WASI, zero top-level `node:*` imports) and the static Linux releases are self-contained LTO `musl` binaries (no GPU, ~6–14 MB RAM), Sculta runs almost anywhere:
 
 | Environment | Providers / Runtimes | How to Run |
 |---|---|---|
@@ -388,6 +388,26 @@ Across 46 low-level optimization passes targeting the `Sculta-Pipe` evaluator, B
 | **Incremental 16-part PNG previews** (256–1024 px, ISO & quad) | Pre-series renderer | **`4.905 ms`** (`1024px` quad) | **40%–65% less time** |
 
 *Measured on Apple Silicon (macOS) in alternating paired release runs; Linux and WASM builds share the portable Rust improvements without claiming macOS timings as Linux numbers.*
+
+### 6. `main` vs. the Last Release
+
+GitHub Actions measures both builds on the same machine after each push to `main` ([`scripts/update_readme_metrics.py`](scripts/update_readme_metrics.py)). It also updates the sizes and the MCP schema numbers above. The table changes when a speed-up moves by more than 15%.
+
+<!-- metrics:start -->
+| Workload | v0.5.1 | **`main`** | Speed-up |
+|---|---:|---:|---:|
+| 20 lists that index another list | 147.2 ms | **9.2 ms** | **16.01×** |
+| Comprehensions with maths | 74.1 ms | **21.6 ms** | **3.44×** |
+| `vcolor(fn=...)` and `uv(fn=...)` on a dense sphere | 69.7 ms | **12.6 ms** | **5.52×** |
+| Macros called in comprehensions | 10.6 ms | **8.9 ms** | **1.19×** |
+| 16 cut and beveled plates in one list | 54.5 ms | **27.2 ms** | **2.00×** |
+| Assembly with gears and screws | 151.4 ms | **107.0 ms** | **1.41×** |
+| 72-hole flange | 71.5 ms | **71.8 ms** | **1.00×** |
+| 30 cuts in sequence | 35.9 ms | **35.3 ms** | **1.01×** |
+| 3,900 one-line statements | 8.2 ms | **15.8 ms** | **0.52×** |
+
+*Median time of `sculta eval --strict` without process start-up, on Linux with 4 cores (Intel(R) Xeon(R) Processor @ 2.10GHz).*
+<!-- metrics:end -->
 
 ---
 

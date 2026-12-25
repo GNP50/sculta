@@ -1,0 +1,61 @@
+name: README metrics
+
+# Measures every push to main and commits the new numbers to README.md.
+# The commit uses GITHUB_TOKEN, so it does not start this or any other workflow.
+
+on:
+  push:
+    branches: [main]
+    paths: ["crates/**", "Cargo.*", "bench/csg/**", "bench/script/**", "scripts/update_readme_metrics.py", ".github/workflows/readme-metrics.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: readme-metrics-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The commit that the timings are compared with. Move both after a release.
+  BASELINE_NAME: v0.5.1
+  BASELINE_SHA: 6b63c235f32a2a57ebeb0b914f04cd6b4e669208
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Binaryen and tiktoken
+        run: |
+          sudo apt-get update && sudo apt-get install -y binaryen
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install tiktoken
+      - name: Build this commit
+        run: |
+          cargo build --locked --release -p sculta-cli -p sculta-mcp
+          npm run build:wasm
+      - name: Build the baseline
+        run: |
+          git worktree add "$RUNNER_TEMP/baseline" "$BASELINE_SHA"
+          cargo build --locked --release -p sculta-cli --manifest-path "$RUNNER_TEMP/baseline/Cargo.toml" --target-dir "$RUNNER_TEMP/baseline-target"
+      - name: Measure and update README.md
+        run: >
+          "$RUNNER_TEMP/venv/bin/python" scripts/update_readme_metrics.py
+          --native target/release/sculta --mcp target/release/sculta-mcp --wasm wasm/sculta.wasm
+          --baseline "$RUNNER_TEMP/baseline-target/release/sculta" --baseline-name "$BASELINE_NAME"
+      - name: Commit README.md
+        run: |
+          if git diff --quiet -- README.md; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "docs(readme): update measured numbers" -- README.md
+          git checkout -- .
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"

@@ -1,0 +1,2 @@
+_parts = [(box(2, 2, 1, at=(i*2.5, 0, 0)) | cut(cyl(0.6, 2, segs=48, at=(i*2.5, 0, 0))) | cut(sphere(0.8, segs=32, at=(i*2.5, 0.8, 0.5))) | bevel(top_rim, 0.05)) for i in range(16)]
+a = merge(_parts)

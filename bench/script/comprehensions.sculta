@@ -1,0 +1,8 @@
+n = 2
+_l0 = [sin(i*0.1)*cos(j*0.2) + max(i, j) % 7 + (1 if i > j else 0) for i in range(64) for j in range(80)]
+_l1 = [sin(i*0.1)*cos(j*0.2) + max(i, j) % 7 + (1 if i > j else 0) for i in range(64) for j in range(80)]
+_l2 = [sin(i*0.1)*cos(j*0.2) + max(i, j) % 7 + (1 if i > j else 0) for i in range(64) for j in range(80)]
+_l3 = [sin(i*0.1)*cos(j*0.2) + max(i, j) % 7 + (1 if i > j else 0) for i in range(64) for j in range(80)]
+_l4 = [sin(i*0.1)*cos(j*0.2) + max(i, j) % 7 + (1 if i > j else 0) for i in range(64) for j in range(80)]
+_l5 = [sin(i*0.1)*cos(j*0.2) + max(i, j) % 7 + (1 if i > j else 0) for i in range(64) for j in range(80)]
+b=box(1,1,1)

@@ -1,0 +1,5 @@
+def g(x, k=1) = x*k + 1
+def h(x) = g(x, k=2) + g(x)
+def post(x, y) = box(0.1, 0.1, h(x)*0.01+0.1, at=(x*0.2, y*0.2, 0))
+a = merge([post(i, j) for i in range(20) for j in range(20)])
+_z = [h(i)+h(i+1) for i in range(1000)]

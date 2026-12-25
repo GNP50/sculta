@@ -25,6 +25,8 @@ jobs:
             arch: aarch64
             deb_arch: arm64
             os: ubuntu-24.04-arm
+            # Some arm64 kernels use 16 or 64 KB pages, and jemalloc refuses pages larger than this.
+            jemalloc_lg_page: "16"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -36,6 +38,7 @@ jobs:
       - name: Build static sculta CLI & sculta-server (${{ matrix.target }})
         env:
           RUSTFLAGS: "--remap-path-prefix=/home/runner=/home -C target-feature=+crt-static"
+          JEMALLOC_SYS_WITH_LG_PAGE: ${{ matrix.jemalloc_lg_page || '12' }}
         run: |
           cargo build --locked --profile static-release --target ${{ matrix.target }} -p sculta-cli -p sculta-mcp -p sculta-server
           out="target/${{ matrix.target }}/static-release"

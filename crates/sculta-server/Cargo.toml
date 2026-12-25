@@ -29,5 +29,9 @@ sculta-core = { path = "../sculta-core" }
 sculta-lang = { path = "../sculta-lang" }
 serde_json = "1"
 
+# The allocator of musl has one lock for all threads. The published Linux binaries use musl.
+[target.'cfg(target_env = "musl")'.dependencies]
+tikv-jemallocator = "0.6"
+
 [lints]
 workspace = true

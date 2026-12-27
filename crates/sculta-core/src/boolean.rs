@@ -8772,6 +8772,8 @@ fn refine_analytic_cylinders_for_tool(a: &PolyMesh, b: &PolyMesh) -> Option<Poly
     }
 
     let b_bb = b.aabb();
+    // Triangles of `b`, built for the first cylinder that needs them and shared by the others.
+    let mut b_tris: Option<Vec<[Vec3; 3]>> = None;
     let mut refinements: Vec<(u32, Vec3, Vec3, f64, usize)> = Vec::new();
 
     // Axial extent, longest circumferential chord and face count of every outer cylinder, in one
@@ -8872,7 +8874,14 @@ fn refine_analytic_cylinders_for_tool(a: &PolyMesh, b: &PolyMesh) -> Option<Poly
         }
 
         // Exact minimum distance from `b`'s solid triangles to the cylinder axis segment `[c_lo, c_hi]`.
-        let d_axis = min_dist_mesh_to_segment(b, c_lo, c_hi);
+        // Only a distance below `radius` matters, so farther triangles are skipped.
+        let tris = b_tris.get_or_insert_with(|| {
+            (0..b.faces.len())
+                .flat_map(|fi| b.triangulate_face(fi))
+                .map(|t| t.map(|i| b.verts[i]))
+                .collect()
+        });
+        let d_axis = min_dist_tris_to_segment(tris, c_lo, c_hi, radius);
         if !d_axis.is_finite() || d_axis >= radius - 1e-7 * radius {
             continue;
         }
@@ -8907,37 +8916,48 @@ fn refine_analytic_cylinders_for_tool(a: &PolyMesh, b: &PolyMesh) -> Option<Poly
     }
 }
 
-/// Minimum Euclidean distance from any triangle of `mesh` to line segment `[seg_a, seg_b]`.
-fn min_dist_mesh_to_segment(mesh: &PolyMesh, seg_a: Vec3, seg_b: Vec3) -> f64 {
+/// Minimum Euclidean distance from any of `tris` to line segment `[seg_a, seg_b]`, or infinity
+/// when it is above `max_dist`.
+fn min_dist_tris_to_segment(tris: &[[Vec3; 3]], seg_a: Vec3, seg_b: Vec3, max_dist: f64) -> f64 {
     let ab = seg_b - seg_a;
     let ab2 = ab.len_sq();
+    let (seg_min, seg_max) = (seg_a.min(seg_b), seg_a.max(seg_b));
     let sample_steps = 16usize;
     let mut best_d2 = f64::INFINITY;
-    for fi in 0..mesh.faces.len() {
-        for [i0, i1, i2] in mesh.triangulate_face(fi) {
-            let tri = [mesh.verts[i0], mesh.verts[i1], mesh.verts[i2]];
-            // Sample segment endpoints + intermediate stations, plus project triangle vertices onto segment.
-            for k in 0..=sample_steps {
-                let t = (k as f64) / (sample_steps as f64);
+    // Slightly above `max_dist`, so that rounding cannot drop a triangle at that distance.
+    let max_d2 = max_dist * max_dist * (1.0 + 1e-9);
+    for tri in tris {
+        // The gap between the bounding boxes is a lower bound of the distance.
+        let tri_min = tri[0].min(tri[1]).min(tri[2]);
+        let tri_max = tri[0].max(tri[1]).max(tri[2]);
+        let gap = (tri_min - seg_max).max(seg_min - tri_max).max(Vec3::splat(0.0));
+        if gap.len_sq() * (1.0 - 1e-9) > best_d2.min(max_d2) {
+            continue;
+        }
+        // Sample segment endpoints + intermediate stations, plus project triangle vertices onto segment.
+        for k in 0..=sample_steps {
+            let t = (k as f64) / (sample_steps as f64);
+            let q = seg_a + ab * t;
+            if let Some((d2, _)) = crate::spatial::closest_barycentric_on_tri(q, tri) {
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                }
+            }
+        }
+        if ab2 > 1e-24 {
+            for &tv in tri {
+                let t = ((tv - seg_a).dot(ab) / ab2).clamp(0.0, 1.0);
                 let q = seg_a + ab * t;
-                if let Some((d2, _)) = crate::spatial::closest_barycentric_on_tri(q, &tri) {
+                if let Some((d2, _)) = crate::spatial::closest_barycentric_on_tri(q, tri) {
                     if d2 < best_d2 {
                         best_d2 = d2;
                     }
                 }
             }
-            if ab2 > 1e-24 {
-                for &tv in &tri {
-                    let t = ((tv - seg_a).dot(ab) / ab2).clamp(0.0, 1.0);
-                    let q = seg_a + ab * t;
-                    if let Some((d2, _)) = crate::spatial::closest_barycentric_on_tri(q, &tri) {
-                        if d2 < best_d2 {
-                            best_d2 = d2;
-                        }
-                    }
-                }
-            }
         }
+    }
+    if best_d2 > max_d2 {
+        return f64::INFINITY;
     }
     best_d2.sqrt()
 }
